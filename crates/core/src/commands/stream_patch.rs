@@ -254,7 +254,7 @@ struct BlockCtx<'a> {
 /// True when a group is exactly one deferred block edit. A group
 /// mixing a block edit with anything else cannot come from the parser
 /// (one `Edit::Block` per op) and is unclassifiable.
-fn block_group(g: &[&Edit]) -> Option<&Edit> {
+fn block_group<'a>(g: &'a [&'a Edit]) -> Option<&'a Edit> {
     match g {
         [e @ Edit::Block { .. }] => Some(e),
         _ => None,
@@ -954,18 +954,17 @@ pub(crate) fn try_stream_patch<W: Write, E: Write>(
     // Block ops resolve their span against owned `LineEntry`s; build
     // them only when the patch carries block edits, so simple patches
     // pay no clone at all.
-    let mut block_entries: Vec<LineEntry> = Vec::new();
-    let block_ctx = if crate::block::has_block_edit(edits) {
-        block_entries = fc.lines_without_hashes();
-        Some(BlockCtx {
-            entries: &block_entries,
-            lines: &lines,
-            total,
-            path: &cmd.file,
-        })
+    let block_entries: Option<Vec<LineEntry>> = if crate::block::has_block_edit(edits) {
+        Some(fc.lines_without_hashes())
     } else {
         None
     };
+    let block_ctx = block_entries.as_ref().map(|entries| BlockCtx {
+        entries,
+        lines: &lines,
+        total,
+        path: &cmd.file,
+    });
     let Some((ops, warnings)) = classify_stream_ops(edits, block_ctx.as_ref()) else {
         return Ok(None);
     };
