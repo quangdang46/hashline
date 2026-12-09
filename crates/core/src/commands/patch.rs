@@ -522,14 +522,39 @@ pub(crate) fn reject_if_source_drifted(
     // for mmap + UTF-8 validation + normalization + xxh3 hashing on every
     // patch write (and again inside the `--safe` persist retry loop) just
     // to answer "did the bytes change".
-    let fresh = std::fs::read(path)?;
+    //
     // Compare the RAW on-disk text, not the normalized form: `normalized`
     // is LF/BOM-stripped, so a BOM add/remove, an EOL-style flip, or a
     // trailing-newline change produced identical normalized text and the
     // drift went unnoticed — the patch then rewrote the file with its own
     // conventions, silently discarding the other writer's encoding change
     // (bd-write-safety-batch-sz62).
-    if fresh != loaded.raw.as_bytes() {
+    //
+    // Stream the on-disk bytes in 64 KiB chunks instead of `fs::read`-ing
+    // a second full-file buffer: same byte-exact fail-loud guarantee, but
+    // no second 20 MB allocation on every patch write (twice under
+    // `--safe`, where this runs before the write and inside the persist
+    // retry loop), and an early exit on the first differing chunk. A
+    // shorter/longer file is drift too — the length check after the loop
+    // catches a prefix-equal file whose tail was appended or truncated.
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let expected = loaded.raw.as_bytes();
+    let mut buf = [0u8; 64 * 1024];
+    let mut offset = 0usize;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if offset + n > expected.len() || buf[..n] != expected[offset..offset + n] {
+            return Err(HashlineError::StaleFile {
+                path: path.display().to_string(),
+            });
+        }
+        offset += n;
+    }
+    if offset != expected.len() {
         return Err(HashlineError::StaleFile {
             path: path.display().to_string(),
         });
