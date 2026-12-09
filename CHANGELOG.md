@@ -14,6 +14,9 @@ Format: grouped by release tag (newest first). `Thanks` credits non-maintainer c
 
 ## [Unreleased]
 
+### Docs
+- **Drift sweep** — README, the built-in guide, and CONTRACT corrected to the v2 anchor format (4-hex `N:hhhh` in every example; the guide's MCP list now counts 8 tools including `search`/`verify`, and its `changed[]` note now says `n`, not `line`); README gains the missing `search`/`verify`/`stats` commands and the `--strict` / `--input-format json` patch flags; the stale "~280 µs anchor resolution" claim is dropped and the FAQ performance numbers are marked as the pre-#134 (v0.9.23) baseline; CONTRACT's `find-block` text shape gains the missing `file_lines` field and its 2-hex hash examples are 4-hex. No behavior changes.
+
 ### Changed
 - **Streaming patch fast-path now handles multi-op batches** — a patch with several simple operations (1-for-1 `SWAP`s, contiguous `DEL` ranges, `INS` at one anchor each) streams through the file in a single pass instead of falling back to the clone/hash/join path. Ops are sorted into file order first (the patch may list them in any order), each anchor hash is verified exactly at its pre-edit line, and the write stays atomic (temp file + fsync + rename) with streaming xxh3 + post-write re-hash verification. The reported changeset reproduces the normal path's diff-based classification: delete+insert runs that touch report as `modified`, so `DEL 10..12` + `INS.PRE 13` reports 2 modified + deleted `[12]`.
 
