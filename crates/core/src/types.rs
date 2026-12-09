@@ -170,7 +170,7 @@ pub enum BlockOp {
 pub struct ChangedLine {
     /// 1-indexed line number in the **result** file.
     pub line: usize,
-    /// xxh32 short hash (2-char hex) of the new content.
+    /// xxh32 short hash (4-char hex, anchor v2) of the new content.
     pub hash: String,
     /// The new line content.
     pub content: String,
