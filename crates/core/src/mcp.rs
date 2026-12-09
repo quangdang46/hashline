@@ -2167,6 +2167,15 @@ impl Session {
             next_id: AtomicU64::new(1),
         });
     }
+
+    /// Drop the roots channel at shutdown. The channel holds a clone of
+    /// the writer sender, so it must be released before the writer is
+    /// joined — otherwise the writer channel never closes and the join
+    /// blocks forever (the server would never exit on stdin EOF / socket
+    /// close).
+    pub(crate) fn detach_roots(&mut self) {
+        self.roots_channel = None;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2426,6 +2435,7 @@ pub fn run(_cmd: McpCmd) -> Result<(), HashlineError> {
         }
     }
 
+    session.detach_roots();
     drop(out_tx);
     let _ = writer.join();
     Ok(())
