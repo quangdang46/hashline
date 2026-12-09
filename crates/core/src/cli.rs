@@ -18,6 +18,7 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Commands {
     Read(ReadCmd),
+    Search(SearchCmd),
     Patch(PatchCmd),
     Write(WriteCmd),
     FindBlock(FindBlockCmd),
@@ -50,6 +51,24 @@ pub struct ReadCmd {
     /// nothing to skip. Kept (skipped by clap) for struct-literal callers.
     #[arg(skip)]
     pub no_cache: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "Search a file and return matching lines as anchors (N:hh|content)")]
+pub struct SearchCmd {
+    pub file: PathBuf,
+    pub pattern: String,
+    /// Treat the pattern as a regex instead of a plain substring.
+    #[arg(long)]
+    pub regex: bool,
+    /// Case-insensitive matching.
+    #[arg(long)]
+    pub ignore_case: bool,
+    /// Maximum number of matches to report.
+    #[arg(long)]
+    pub limit: Option<usize>,
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
