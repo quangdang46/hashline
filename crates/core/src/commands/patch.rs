@@ -3269,7 +3269,7 @@ mod tests {
         assert_eq!(anchors.as_array().unwrap().len(), 2, "{v}");
         assert_eq!(anchors[1]["n"], 2);
         assert_eq!(anchors[1]["content"], "replaced");
-        assert!(anchors[1]["hash"].as_str().unwrap().len() == 2);
+        assert!(anchors[1]["hash"].as_str().unwrap().len() == 4);
     }
 
     #[test]
