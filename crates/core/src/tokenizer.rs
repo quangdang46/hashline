@@ -140,7 +140,7 @@ pub fn scan_line_number(bytes: &[u8], index: usize, end: usize) -> Option<Number
 struct RangeScan {
     range: ParsedRange,
     next_index: usize,
-    hash: Option<u8>,
+    hash: Option<AnchorHash>,
 }
 
 fn scan_range_separator(bytes: &[u8], index: usize, end: usize) -> Option<usize> {
@@ -1523,7 +1523,7 @@ mod tests {
             BlockTarget::Cut(range, hash, register) => {
                 assert_eq!(range.start.line, 2);
                 assert_eq!(range.end.line, 2);
-                assert_eq!(hash, Some(0xab));
+                assert_eq!(hash, Some(AnchorHash::v1(0xab)));
                 assert_eq!(register.as_deref(), Some("fn"));
             }
             other => panic!("expected Cut, got {other:?}"),
@@ -1613,12 +1613,12 @@ mod tests {
         match classify_op("SWAP 2:67:") {
             BlockTarget::Replace(range, hash) => {
                 assert_eq!(range.start.line, 2);
-                assert_eq!(hash, Some(0x67));
+                assert_eq!(hash, Some(AnchorHash::v1(0x67)));
             }
             other => panic!("expected Replace, got {other:?}"),
         }
         match classify_op("SWAP 2:6:") {
-            BlockTarget::Replace(_, hash) => assert_eq!(hash, Some(0x06)),
+            BlockTarget::Replace(_, hash) => assert_eq!(hash, Some(AnchorHash::v1(0x06))),
             other => panic!("expected Replace, got {other:?}"),
         }
         match classify_op("SWAP 2:") {
@@ -1634,8 +1634,8 @@ mod tests {
             BlockTarget::Delete(range, hash) => {
                 assert_eq!(range.start.line, 2);
                 assert_eq!(range.end.line, 4);
-                assert_eq!(hash, Some(0xd4));
-                assert_eq!(range.end_hash, Some(0xee));
+                assert_eq!(hash, Some(AnchorHash::v1(0xd4)));
+                assert_eq!(range.end_hash, Some(AnchorHash::v1(0xee)));
             }
             other => panic!("expected Delete, got {other:?}"),
         }
@@ -1643,7 +1643,7 @@ mod tests {
         match classify_op("SWAP 2..3:67:") {
             BlockTarget::Replace(range, hash) => {
                 assert_eq!(hash, None);
-                assert_eq!(range.end_hash, Some(0x67));
+                assert_eq!(range.end_hash, Some(AnchorHash::v1(0x67)));
             }
             other => panic!("expected Replace, got {other:?}"),
         }
