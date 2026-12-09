@@ -779,6 +779,7 @@ mod tests {
             verbose,
             emit_anchors,
             strict: false,
+            lock: false,
             input_format: crate::cli::InputFormat::Text,
         };
         let mut stdout = Vec::new();
@@ -812,6 +813,7 @@ mod tests {
             verbose,
             emit_anchors,
             strict: false,
+            lock: false,
             input_format: crate::cli::InputFormat::Text,
         };
         let mut stdout = Vec::new();
@@ -944,6 +946,7 @@ mod tests {
             verbose: false,
             emit_anchors: false,
             strict: false,
+            lock: false,
             input_format: crate::cli::InputFormat::Text,
         };
         let mut stdout = Vec::new();
@@ -994,6 +997,7 @@ mod tests {
             verbose: false,
             emit_anchors: false,
             strict: false,
+            lock: false,
             input_format: crate::cli::InputFormat::Text,
         };
         let mut stdout = Vec::new();
@@ -1045,6 +1049,7 @@ mod tests {
             verbose: false,
             emit_anchors: false,
             strict: false,
+            lock: false,
             input_format: crate::cli::InputFormat::Text,
         };
         let mut stdout = Vec::new();
@@ -1072,6 +1077,7 @@ mod tests {
             verbose: false,
             emit_anchors: false,
             strict: false,
+            lock: false,
             input_format: crate::cli::InputFormat::Text,
         };
         let mut stdout = Vec::new();

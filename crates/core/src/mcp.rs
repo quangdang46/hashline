@@ -169,7 +169,7 @@ Insert: {"name":"patch","arguments":{"file":"a.txt","patch":"INS.POST 2:ab:\n+ad
 Delete: {"name":"patch","arguments":{"file":"a.txt","patch":"DEL 2:ab..4"}}
 Multiple operations: {"name":"patch","arguments":{"file":"a.txt","patch":"SWAP 2:ab:\n+replacement\nDEL 5:cd\nINS.TAIL:\n+last","return_updated_anchors":true}}
 
-All targets in a batch refer to the same pre-edit file, not intermediate output. Keep operations independent and non-overlapping. Unknown/malformed operation keywords can reject the whole patch; other parser warnings may accompany a successful edit. Parsing/application failures do not write the file; this is not a crash-safe or concurrent-write guarantee. On failure, inspect the error, read again for stale/invalid anchors, and rebuild rather than guessing or removing hashes. Success returns OK path#hash edits=N changed=N and rows (~N:hhhh|content modified, +N:hhhh|content inserted, -N deleted), plus parser warnings when present; the full fresh anchor listing is returned by default (pass return_updated_anchors: false to opt out; dry-run never returns it). Writes are direct, not crash-safe transactions, and do not lock out concurrent writers.
+All targets in a batch refer to the same pre-edit file, not intermediate output. Keep operations independent and non-overlapping. Unknown/malformed operation keywords can reject the whole patch; other parser warnings may accompany a successful edit. Parsing/application failures do not write the file; this is not a crash-safe or concurrent-write guarantee. On failure, inspect the error, read again for stale/invalid anchors, and rebuild rather than guessing or removing hashes. Success returns OK path#hash edits=N changed=N and rows (~N:hhhh|content modified, +N:hhhh|content inserted, -N deleted), plus parser warnings when present; the full fresh anchor listing is returned by default (pass return_updated_anchors: false to opt out; dry-run never returns it). Writes are direct, not crash-safe transactions, and do not lock out concurrent writers. Pass `lock: true` (or set HASHLINE_LOCK=1 server-wide) to hold an exclusive lock across the patch instead; a contended lock fails with FILE_LOCKED after ~5s.
 
 Structured alternative: pass `operations` (an array of operation objects) instead of `patch` — same ops, no `+`-prefix escaping, schema-validated per operation. Pass `request_id` (a client-chosen unique string, e.g. a UUID) to make a retry safe: repeating the same request_id with the same arguments returns the first result without re-applying; reusing it with different arguments is an error."#;
 
@@ -222,6 +222,7 @@ fn tool_list() -> ToolList {
                         "dry_run": {"type": "boolean", "description": "Default false. Validate/apply in memory without writing. Returns a bounded unified-diff-style change list (same @@/+/− rows as `patch --dry-run`), never the whole file. Parser and apply-time warnings, when present, appear before the diff. Not a diff of context; no fresh anchor listing, even if return_updated_anchors is true."},
                         "return_updated_anchors": {"type": "boolean", "description": "Default true. After a successful non-dry-run write, append the complete [path#HASH] and N:hhhh|content listing for follow-up edits, so the next edit needs no extra read. Pass false to get only changed rows. Dry-run never returns the listing."},
                         "strict": {"type": "boolean", "description": "Default false. Reject patches that anchor existing lines by bare line number (N) with no content hash; use N:hhhh anchors from read instead. Also enabled server-wide by HASHLINE_STRICT=1."},
+                        "lock": {"type": "boolean", "description": "Default false. Hold an exclusive lock on the file across load → apply → write, closing the concurrent-write race; if another patch holds the lock, this fails with FILE_LOCKED after ~5s instead of waiting forever. Also enabled server-wide by HASHLINE_LOCK=1."},
                         "json": {"type": "boolean", "description": "Return the result as a JSON object (success, file, hash, edits_applied, changed, warnings, updated_anchors when requested) instead of compact text; default false. structuredContent carries the same object either way."}
                     },
                     "required": ["file"]
@@ -741,8 +742,16 @@ fn handle_patch(
     return_updated_anchors: bool,
     json: bool,
     strict: bool,
+    lock: bool,
 ) -> ToolOutput {
     let path = Path::new(file);
+    // Opt-in file lock (issue #131): acquire before the load so the
+    // guard spans load → apply → write → verify; released on drop,
+    // including every early return below.
+    let _patch_lock = match crate::commands::file_lock::acquire_if_requested(path, lock) {
+        Ok(guard) => guard,
+        Err(e) => return err_output(&e),
+    };
     let fc = match crate::cache::load(path) {
         Ok(fc) => fc,
         Err(e) => return err_output(&e),
@@ -1192,6 +1201,7 @@ fn call_patch_with_idempotency(args: &Value) -> Result<ToolOutput, JsonRpcError>
             opt_bool_default(args, "return_updated_anchors", true),
             opt_bool(args, "json"),
             opt_bool(args, "strict"),
+            opt_bool(args, "lock"),
         )
     };
     let Some(rid) = request_id else {
@@ -1584,7 +1594,7 @@ mod tests {
             ),
             (
                 "patch",
-                json!({"file": "string", "patch": "string", "operations": "array", "request_id": "string", "dry_run": "boolean", "return_updated_anchors": "boolean", "json": "boolean", "strict": "boolean"}),
+                json!({"file": "string", "patch": "string", "operations": "array", "request_id": "string", "dry_run": "boolean", "return_updated_anchors": "boolean", "json": "boolean", "strict": "boolean", "lock": "boolean"}),
                 json!(["file"]),
             ),
             (
@@ -2034,19 +2044,48 @@ mod tests {
     }
 
     #[test]
+    fn patch_with_lock_param_applies_through_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let file = path.to_str().unwrap();
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let result = call_tool(
+            "patch",
+            &json!({"file": file, "patch": "SWAP 2:\n+replaced", "lock": true}),
+        )
+        .unwrap();
+        assert!(result.get("isError").is_none(), "{result}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "one\nreplaced\nthree\n"
+        );
+        // The lock was released: a second locked patch succeeds.
+        let again = call_tool(
+            "patch",
+            &json!({"file": file, "patch": "SWAP 1:\n+uno", "lock": true}),
+        )
+        .unwrap();
+        assert!(again.get("isError").is_none(), "{again}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "uno\nreplaced\nthree\n"
+        );
+    }
+
+    #[test]
     fn patch_preview_and_anchor_opt_in_match_descriptions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
         std::fs::write(&path, "old\n").unwrap();
         let file = path.to_str().unwrap();
         let patch = "INS.TAIL:\n+new";
-        let preview = handle_patch(file, Some(patch), None, true, true, false, false);
+        let preview = handle_patch(file, Some(patch), None, true, true, false, false, false);
         // Bounded unified-diff output, not the whole proposed file.
         assert_eq!(preview.text, "@@ -- ++ @@\n+new\n", "{}", preview.text);
         assert_eq!(preview.structured.as_ref().unwrap()["dry_run"], json!(true));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
 
-        let result = handle_patch(file, Some(patch), None, false, false, false, false);
+        let result = handle_patch(file, Some(patch), None, false, false, false, false, false);
         assert!(result.text.starts_with("OK "), "{}", result.text);
         if !crate::commands::patch::emit_anchors_from_env() {
             assert!(
@@ -2061,6 +2100,7 @@ mod tests {
             None,
             false,
             true,
+            false,
             false,
             false,
         );

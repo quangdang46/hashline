@@ -120,6 +120,16 @@ pub struct PatchCmd {
     #[arg(long)]
     #[serde(default)]
     pub strict: bool,
+    /// Opt-in file lock (issue #131): hold an exclusive lock on the
+    /// target file across load → apply → write → verify, closing the
+    /// residual concurrent-write race the drift check cannot. Also
+    /// enabled via `HASHLINE_LOCK=1`. Unix uses `flock`; other
+    /// platforms use a lockfile in the system temp dir. A contended
+    /// lock fails with `FILE_LOCKED` after ~5s instead of waiting
+    /// forever.
+    #[arg(long)]
+    #[serde(default)]
+    pub lock: bool,
     /// Input format of the patch argument: `text` (the DSL, default) or
     /// `json` (structured `{"operations": [...]}` — see `json_patch`).
     #[arg(long, value_enum, default_value_t = InputFormat::Text)]
