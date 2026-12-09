@@ -1934,6 +1934,9 @@ pub(crate) fn response_line(response: &JsonRpcResponse) -> String {
 #[derive(Clone, Debug)]
 pub(crate) struct Root {
     pub path: PathBuf,
+    // The client's optional display name: part of the MCP root shape,
+    // kept for debugging and tests; scoping only needs the path.
+    #[allow(dead_code)]
     pub name: Option<String>,
 }
 
@@ -2071,6 +2074,10 @@ fn fetch_roots(session: &mut Session, timeout: Duration) -> Option<Vec<Root>> {
                     // Stale answer to an earlier timed-out fetch.
                     continue;
                 }
+                if resp.error.is_some() {
+                    // The client refused the roots/list request.
+                    return None;
+                }
                 return resp.result.as_ref().and_then(parse_roots_result);
             }
             Err(_) => return None, // Timeout, or the reader thread ended.
@@ -2147,7 +2154,7 @@ impl Session {
     /// Attach the transport channel for the server-initiated `roots/list`
     /// round-trip (stdio and Unix socket transports; not HTTP). The
     /// reader thread gets the matching `RootsReader` separately.
-    pub fn attach_roots(
+    pub(crate) fn attach_roots(
         &mut self,
         out_tx: mpsc::Sender<String>,
         responses: mpsc::Receiver<ClientResponse>,
@@ -2190,7 +2197,7 @@ pub fn handle_request(request: &JsonRpcRequest, session: &mut Session) -> JsonRp
                 .as_ref()
                 .and_then(|p| p.get("capabilities"))
                 .and_then(|c| c.get("roots"));
-            session.roots_supported = roots_cap.map_or(false, Value::is_object);
+            session.roots_supported = roots_cap.is_some_and(Value::is_object);
             session.roots_cached = None;
             session.roots_fetch_failed = false;
             let info = serde_json::json!({
