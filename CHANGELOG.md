@@ -15,6 +15,9 @@ Format: grouped by release tag (newest first). `Thanks` credits non-maintainer c
 ## [Unreleased]
 
 ### Changed
+- **Daemon/MCP file cache** — the daemon and `hashline mcp` server now keep loaded files in a process-global cache (new `cache` module): repeat `read`/`search`/`verify`/`patch` calls on the same file skip the mmap + UTF-8 validation + normalization + xxh3 hashing and reuse the loaded content. Every hit is validated by `stat` (length + mtime secs/nanos, plus dev+ino on Unix); any mismatch reloads. Entries are invalidated after any write through the daemon (`patch`, `write`, `remove`, `rename`), and the patch drift check still runs on every write as the backstop. The cache is capped at 64 entries (FIFO eviction) and is MCP/daemon-only — one-shot CLI commands still load fresh, so CLI behavior is unchanged.
+
+### Changed
 - **Streaming patch fast-path now handles multi-op batches** — a patch with several simple operations (1-for-1 `SWAP`s, contiguous `DEL` ranges, `INS` at one anchor each) streams through the file in a single pass instead of falling back to the clone/hash/join path. Ops are sorted into file order first (the patch may list them in any order), each anchor hash is verified exactly at its pre-edit line, and the write stays atomic (temp file + fsync + rename) with streaming xxh3 + post-write re-hash verification. The reported changeset reproduces the normal path's diff-based classification: delete+insert runs that touch report as `modified`, so `DEL 10..12` + `INS.PRE 13` reports 2 modified + deleted `[12]`.
 
 ### Added
