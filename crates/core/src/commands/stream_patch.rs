@@ -1012,7 +1012,7 @@ fn stream_write(
     let written_digest: Cell<u64> = Cell::new(0);
     let normalized_digest: Cell<u64> = Cell::new(0);
     let anchors_cell: Cell<Option<Vec<ChangedLine>>> = Cell::new(None);
-    crate::commands::common::atomic_write_with_check(
+    if let Err(e) = crate::commands::common::atomic_write_with_check(
         path,
         |file| {
             let mut em = Emitter::new(file, separator, bom, collect_anchors)?;
