@@ -267,7 +267,9 @@ pub fn run<W: Write, E: Write>(
 
   hashline mcp
 
-  Runs a stdio JSON-RPC server exposing 8 tools:
+  Runs a stdio JSON-RPC server exposing 8 tools (input is
+  newline-delimited or Content-Length framed JSON-RPC; responses are
+  newline-delimited):
     • read       — read file with snapshot hash
     • patch      — apply patch (SWAP/DEL/INS.*/BLK.*)
     • write      — write content to a new file
