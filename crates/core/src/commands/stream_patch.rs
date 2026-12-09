@@ -324,10 +324,7 @@ fn resolve_block_spans(
         let Some((start, end)) = spans[gi] else {
             continue;
         };
-        let Some(Edit::Block {
-            mode, payloads, ..
-        }) = block_group(g)
-        else {
+        let Some(Edit::Block { mode, payloads, .. }) = block_group(g) else {
             continue;
         };
         if mode.is_none() && payloads.is_empty() {
@@ -361,10 +358,7 @@ fn classify_block_group(
     span: (usize, usize),
     entries: &[LineEntry],
 ) -> Option<(StreamOp, Vec<String>)> {
-    let Edit::Block {
-        payloads, mode, ..
-    } = edit
-    else {
+    let Edit::Block { payloads, mode, .. } = edit else {
         return None;
     };
     let (start, end) = span;
@@ -390,9 +384,7 @@ fn classify_block_group(
                 warnings.push(warning);
                 effective = repaired;
             } else {
-                for issue in
-                    crate::apply::detect_boundary_issues(&effective, start, end, entries)
-                {
+                for issue in crate::apply::detect_boundary_issues(&effective, start, end, entries) {
                     warnings.push(issue);
                 }
             }
@@ -1740,8 +1732,7 @@ mod tests {
     #[test]
     fn stream_block_insert_after_and_before() {
         let content = block_content();
-        let patch_text =
-            "INS.BLK.POST 101:\n+// after alpha\nINS.BLK.PRE 107:\n+// before beta";
+        let patch_text = "INS.BLK.POST 101:\n+// after alpha\nINS.BLK.PRE 107:\n+// before beta";
         let (after, _, _dir, cs) =
             stream_patch_file(&content, patch_text, "a.rs", false, false, false);
         let lines: Vec<&str> = after.lines().collect();
@@ -1776,7 +1767,10 @@ mod tests {
         assert_eq!(cs.modified.len(), 4);
         assert_eq!(cs.modified[0].line, 101);
         assert_eq!(cs.modified[3].line, 121);
-        assert_eq!(cs.deleted, vec![104, 105, 107, 108, 109, 110, 111, 112, 113]);
+        assert_eq!(
+            cs.deleted,
+            vec![104, 105, 107, 108, 109, 110, 111, 112, 113]
+        );
         let fc = FileContent::load(&path).unwrap();
         assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
         let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.rs");
@@ -1885,25 +1879,13 @@ mod tests {
     fn stream_block_unresolvable_falls_back() {
         let content = block_content();
         // Blank-line anchor: no enclosing block.
-        let (taken, after) = try_stream_on_file(
-            &content,
-            "SWAP.BLK 106:\n+x",
-            "a.rs",
-            false,
-            false,
-            false,
-        );
+        let (taken, after) =
+            try_stream_on_file(&content, "SWAP.BLK 106:\n+x", "a.rs", false, false, false);
         assert!(!taken);
         assert_eq!(after, content);
         // Filler line far from any brace: no enclosing block either.
-        let (taken, after) = try_stream_on_file(
-            &content,
-            "SWAP.BLK 50:\n+x",
-            "a.rs",
-            false,
-            false,
-            false,
-        );
+        let (taken, after) =
+            try_stream_on_file(&content, "SWAP.BLK 50:\n+x", "a.rs", false, false, false);
         assert!(!taken);
         assert_eq!(after, content);
     }
@@ -1962,14 +1944,7 @@ mod tests {
         let real = crate::hash::short_hash_value16_indexed("fn beta() {", 107);
         let wrong = crate::hash::format_short_hash16(real ^ 0x5555);
         let patch_text = format!("SWAP.BLK 107:{wrong}:\n+fn beta2() {{");
-        let (taken, after) = try_stream_on_file(
-            &content,
-            &patch_text,
-            "a.rs",
-            false,
-            false,
-            false,
-        );
+        let (taken, after) = try_stream_on_file(&content, &patch_text, "a.rs", false, false, false);
         assert!(!taken);
         assert_eq!(after, content);
     }
@@ -1977,14 +1952,8 @@ mod tests {
     #[test]
     fn stream_block_anchor_out_of_range_falls_back() {
         let content = block_content();
-        let (taken, after) = try_stream_on_file(
-            &content,
-            "SWAP.BLK 999:\n+x",
-            "a.rs",
-            false,
-            false,
-            false,
-        );
+        let (taken, after) =
+            try_stream_on_file(&content, "SWAP.BLK 999:\n+x", "a.rs", false, false, false);
         assert!(!taken);
         assert_eq!(after, content);
     }
