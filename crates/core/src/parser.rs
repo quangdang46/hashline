@@ -1650,10 +1650,7 @@ mod audit_hardening_tests {
             Edit::Delete { expected_hash, .. } => Some(*expected_hash),
             _ => None,
         });
-        assert_eq!(
-            delete_hash,
-            Some(Some(crate::hash::AnchorHash::v2(0xabcd)))
-        );
+        assert_eq!(delete_hash, Some(Some(crate::hash::AnchorHash::v2(0xabcd))));
     }
 
     #[test]
