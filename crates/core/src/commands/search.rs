@@ -68,13 +68,16 @@ pub fn run<W: Write, E: Write>(
 /// `(matches, total_visible_lines)`. Matches are `(line_no, content,
 /// short_hash16)` borrowed from `fc` — no line is cloned, and a capped
 /// `--limit` bounds the result to O(limit).
+/// One search hit: line number, line content, and its 16-bit anchor hash.
+pub type SearchMatch<'a> = (usize, &'a str, u16);
+
 pub(crate) fn search_matches<'a>(
     fc: &'a FileContent,
     pattern: &str,
     regex: bool,
     ignore_case: bool,
     limit: Option<usize>,
-) -> Result<(Vec<(usize, &'a str, u16)>, usize), HashlineError> {
+) -> Result<(Vec<SearchMatch<'a>>, usize), HashlineError> {
     let raw_lines = fc.lines();
     let total = if fc.trailing_newline && !raw_lines.is_empty() {
         raw_lines.len() - 1
