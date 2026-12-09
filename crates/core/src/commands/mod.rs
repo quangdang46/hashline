@@ -9,4 +9,5 @@ pub mod search;
 pub mod serve;
 pub mod stream_patch;
 pub mod update;
+pub mod verify;
 pub mod write;
