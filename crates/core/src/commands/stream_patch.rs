@@ -38,7 +38,9 @@ use crate::cli::PatchCmd;
 use crate::context::{CommandContext, OutputMode};
 use crate::document::FileContent;
 use crate::error::HashlineError;
-use crate::hash::{format_short_hash, short_hash_value_indexed};
+use crate::hash::{
+    AnchorHash, format_short_hash, short_hash_value16_indexed, short_hash_value_indexed,
+};
 use crate::types::{Anchor, ChangeSet, ChangedLine, Cursor, Edit, InsertMode};
 
 /// Only stream patches on files at least this large: below it the
@@ -60,27 +62,27 @@ enum StreamOp {
     Swap {
         start: usize,
         end: usize,
-        expected_first: Option<u8>,
-        expected_last: Option<u8>,
+        expected_first: Option<AnchorHash>,
+        expected_last: Option<AnchorHash>,
         replacement: Vec<String>,
     },
     /// Delete lines `start..=end`.
     Delete {
         start: usize,
         end: usize,
-        expected_first: Option<u8>,
-        expected_last: Option<u8>,
+        expected_first: Option<AnchorHash>,
+        expected_last: Option<AnchorHash>,
     },
     /// Insert `texts` after line `line`.
     InsertAfter {
         line: usize,
-        expected: Option<u8>,
+        expected: Option<AnchorHash>,
         texts: Vec<String>,
     },
     /// Insert `texts` before line `line`.
     InsertBefore {
         line: usize,
-        expected: Option<u8>,
+        expected: Option<AnchorHash>,
         texts: Vec<String>,
     },
     /// Insert `texts` at the start of the file.
@@ -232,7 +234,7 @@ fn classify_stream_op(edits: &[Edit]) -> Option<StreamOp> {
 
     // Insert-only: every insert must share one cursor.
     let mut texts = Vec::with_capacity(inserts.len());
-    let mut expected: Option<u8> = None;
+    let mut expected: Option<AnchorHash> = None;
     let mut expected_set = false;
     for ins in &inserts {
         let Edit::Insert {
@@ -288,12 +290,12 @@ fn classify_stream_op(edits: &[Edit]) -> Option<StreamOp> {
 /// the normal path, which owns fuzzy relocation and stale-anchor
 /// errors — the fast path never guesses a new location.
 fn anchor_hashes_match(lines: &[&str], op: &StreamOp) -> bool {
-    let at = |line: usize, expected: Option<u8>| -> bool {
+    let at = |line: usize, expected: Option<AnchorHash>| -> bool {
         match expected {
             None => true,
             Some(h) => lines
                 .get(line.wrapping_sub(1))
-                .map(|c| short_hash_value_indexed(c, line) == h)
+                .map(|c| h.matches(short_hash_value16_indexed(c, line)))
                 .unwrap_or(false),
         }
     };
@@ -616,6 +618,10 @@ mod tests {
         crate::hash::format_short_hash(crate::hash::short_hash_value_indexed(content, line))
     }
 
+    fn hh16(content: &str, line: usize) -> String {
+        crate::hash::format_short_hash16(crate::hash::short_hash_value16_indexed(content, line))
+    }
+
     fn big_content(n: usize) -> String {
         (1..=n)
             .map(|i| format!("line {i}"))
@@ -822,6 +828,47 @@ mod tests {
             "{out} vs {}",
             fc.hash
         );
+    }
+
+    #[test]
+    fn stream_swap_v2_anchor() {
+        let content = big_content(150);
+        let h100 = hh16("line 100", 100);
+        let patch_text = format!("SWAP 100:{h100}:\n+replaced 100");
+        let (after, _, _dir, cs) = stream_patch(&content, &patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 150);
+        assert_eq!(lines[99], "replaced 100");
+        assert_eq!(cs.modified.len(), 1);
+    }
+
+    #[test]
+    fn stream_v2_wrong_hash_falls_back_without_writing() {
+        let content = big_content(150);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, &content).unwrap();
+        let fc = FileContent::load(&path).unwrap();
+        let real = crate::hash::short_hash_value16_indexed("line 100", 100);
+        let wrong = crate::hash::format_short_hash16(real ^ 0x5555);
+        let patch_text = format!("SWAP 100:{wrong}:\n+replaced");
+        let (edits, _, _, _) = parse_patch(&patch_text);
+        let cmd = crate::cli::PatchCmd {
+            file: path.clone(),
+            patch: patch_text,
+            dry_run: false,
+            safe: false,
+            json: false,
+            verbose: false,
+            emit_anchors: false,
+            strict: false,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = CommandContext::new(&mut stdout, &mut stderr, OutputMode::Compact);
+        let cs = try_stream_patch(&mut ctx, &cmd, &fc, &edits, false).unwrap();
+        assert!(cs.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
     }
 
     #[test]
