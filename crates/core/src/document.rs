@@ -112,15 +112,14 @@ impl FileContent {
         // drift check compare CRLF disk bytes against LF text and report
         // every CRLF/CR patch as STALE_FILE).
         let has_cr = memchr(b'\r', body.as_bytes()).is_some();
-        let (newline, normalized): (NewlineStyle, Arc<str>) =
-            if has_cr {
-                (
-                    NewlineStyle::from_normalize(crate::normalize::detect_line_ending(body)),
-                    Arc::from(crate::normalize::normalize_to_lf(body)),
-                )
-            } else {
-                (NewlineStyle::Lf, Arc::from(body))
-            };
+        let (newline, normalized): (NewlineStyle, Arc<str>) = if has_cr {
+            (
+                NewlineStyle::from_normalize(crate::normalize::detect_line_ending(body)),
+                Arc::from(crate::normalize::normalize_to_lf(body)),
+            )
+        } else {
+            (NewlineStyle::Lf, Arc::from(body))
+        };
         // `trailing_newline` must be computed on the *normalized* text, not
         // the raw bytes: a pure-CR file ("a\rb\r") has no '\n' in raw form,
         // so checking `raw.ends_with('\n')` reported false while
