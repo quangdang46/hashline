@@ -63,6 +63,13 @@ pub fn run<W: Write, E: Write>(
         eprintln!("warning: {w}");
     }
 
+    // Strict mode (issue #131): bare `N` anchors apply by position only
+    // and lose all stale-anchor protection. Reject before the streaming
+    // fast-path and before any write — nothing lands when this fires.
+    if cmd.strict || strict_from_env() {
+        reject_hashless_anchors(&warnings)?;
+    }
+
     // File-level ops (`REM` / `MV <dest>`). These used to be parsed and then
     // silently discarded — the patch reported success while nothing
     // happened. Conservative semantics (documented in CHANGELOG): a patch
@@ -439,6 +446,36 @@ pub fn emit_anchors_from_env() -> bool {
         ),
         Err(_) => false,
     }
+}
+
+/// Strict mode (issue #131): `HASHLINE_STRICT=1` enables the same
+/// bare-anchor rejection as `patch --strict`.
+pub fn strict_from_env() -> bool {
+    match std::env::var("HASHLINE_STRICT") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Fail-closed check for strict mode: a patch that anchors existing
+/// lines by bare line number (`N`) carries no content hash and applies
+/// by position only, so it cannot detect a stale read. Returns a
+/// `PatchRejected` error when the parser emitted the hashless-anchor
+/// warning; `Ok(())` otherwise.
+pub fn reject_hashless_anchors(warnings: &[String]) -> Result<(), HashlineError> {
+    if warnings
+        .iter()
+        .any(|w| w.contains(crate::messages::HASHLESS_ANCHOR_WARNING))
+    {
+        return Err(HashlineError::PatchRejected {
+            reason: "patch uses bare line-number anchors (N) with no content hash —                      re-read the file and use N:hh anchors from `hashline read` output,                      or retry without --strict"
+                .into(),
+        });
+    }
+    Ok(())
 }
 
 /// Write the full fresh anchor listing from the changeset in `read` output
@@ -3035,6 +3072,7 @@ mod tests {
             json,
             verbose: false,
             emit_anchors,
+            strict: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -3045,6 +3083,95 @@ mod tests {
         );
         super::run(&mut ctx, cmd).expect("patch should succeed");
         String::from_utf8(stdout).unwrap()
+    }
+
+    /// Drive the full CLI `patch::run` against a temp file with a
+    /// chosen strict flag; returns stdout and the run result.
+    fn run_patch_strict(
+        dir: &std::path::Path,
+        name: &str,
+        content: &str,
+        patch_text: &str,
+        strict: bool,
+    ) -> (String, Result<(), crate::error::HashlineError>) {
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        let cmd = crate::cli::PatchCmd {
+            file: path.clone(),
+            patch: patch_text.to_string(),
+            dry_run: false,
+            safe: false,
+            json: false,
+            verbose: false,
+            emit_anchors: false,
+            strict,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = crate::context::CommandContext::new(
+            &mut stdout,
+            &mut stderr,
+            crate::context::output_mode_for(&crate::cli::Commands::Patch(cmd.clone())),
+        );
+        let result = super::run(&mut ctx, cmd);
+        (String::from_utf8(stdout).unwrap(), result)
+    }
+
+    #[test]
+    fn strict_rejects_bare_anchor_patch_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let (out, result) = run_patch_strict(
+            dir.path(),
+            "a.txt",
+            "line one\nline two\nline three\n",
+            "SWAP 2:\n+replaced",
+            true,
+        );
+        assert!(result.is_err(), "{out}");
+        let err = format!("{}", result.unwrap_err());
+        assert!(err.contains("bare line-number anchors"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "line one\nline two\nline three\n"
+        );
+    }
+
+    #[test]
+    fn non_strict_still_applies_bare_anchor_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, result) = run_patch_strict(
+            dir.path(),
+            "a.txt",
+            "line one\nline two\nline three\n",
+            "SWAP 2:\n+replaced",
+            false,
+        );
+        assert!(result.is_ok(), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "line one\nreplaced\nline three\n"
+        );
+    }
+
+    #[test]
+    fn strict_accepts_hash_qualified_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let h2 = crate::hash::format_short_hash(crate::hash::short_hash_value_indexed(
+            "line two", 2,
+        ));
+        let (out, result) = run_patch_strict(
+            dir.path(),
+            "a.txt",
+            "line one\nline two\nline three\n",
+            &format!("SWAP 2:{h2}:\n+replaced"),
+            true,
+        );
+        assert!(result.is_ok(), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "line one\nreplaced\nline three\n"
+        );
     }
 
     #[test]
@@ -3108,6 +3235,7 @@ mod tests {
             json: false,
             verbose: false,
             emit_anchors: true,
+            strict: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -3361,6 +3489,7 @@ mod tests {
             json: false,
             verbose: false,
             emit_anchors: false,
+            strict: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -4075,6 +4204,7 @@ mod tests {
             json: false,
             verbose: false,
             emit_anchors: false,
+            strict: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
