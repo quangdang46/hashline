@@ -4,7 +4,7 @@ use crate::cli::ReadCmd;
 use crate::context::CommandContext;
 use crate::document::FileContent;
 use crate::error::HashlineError;
-use crate::hash::{format_short_hash, short_hash_value_indexed, write_short_hash_bytes};
+use crate::hash::{format_short_hash16, short_hash_value16_indexed, write_short_hash16_bytes};
 
 /// Parse the requested line window for `read`.
 ///
@@ -87,13 +87,13 @@ pub fn run<W: Write, E: Write>(
     // hashing/allocation cost is O(window) instead of O(file).
     // `raw_lines` borrows `fc.normalized`, so the slices stay valid
     // for the whole output loop.
-    let window: Vec<(usize, &str, u8)> = (start..=end)
+    let window: Vec<(usize, &str, u16)> = (start..=end)
         .filter_map(|line_no| {
             raw_lines.get(line_no - 1).map(|content| {
                 (
                     line_no,
                     *content,
-                    short_hash_value_indexed(content, line_no),
+                    short_hash_value16_indexed(content, line_no),
                 )
             })
         })
@@ -122,7 +122,7 @@ pub fn run<W: Write, E: Write>(
             write!(out, "{{\"content\":")?;
             serde_json::to_writer(&mut *out, content)?;
             write!(out, ",\"hash\":")?;
-            serde_json::to_writer(&mut *out, &format_short_hash(*short_hash))?;
+            serde_json::to_writer(&mut *out, &format_short_hash16(*short_hash))?;
             write!(out, ",\"n\":{}}}", line_no)?;
         }
         write!(out, "],\"path\":")?;
@@ -135,12 +135,12 @@ pub fn run<W: Write, E: Write>(
             crate::output::escape_compact_field(&fc.path.display().to_string()),
             fc.hash
         )?;
-        let mut hash_buf = [0u8; 2];
+        let mut hash_buf = [0u8; 4];
         for (line_no, content, short_hash) in &window {
             if content.is_empty() && *line_no == raw_lines.len() && fc.trailing_newline {
                 continue;
             }
-            write_short_hash_bytes(&mut hash_buf, *short_hash);
+            write_short_hash16_bytes(&mut hash_buf, *short_hash);
             let hash_str = unsafe { std::str::from_utf8_unchecked(&hash_buf) };
             writeln!(ctx.stdout(), "{}:{}|{}", line_no, hash_str, content)?;
         }
