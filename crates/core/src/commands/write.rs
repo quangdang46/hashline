@@ -83,8 +83,8 @@ pub fn run<W: Write, E: Write>(
     // disk read. `raw` is never consulted on these paths.
     let written_fc = crate::document::FileContent {
         path: cmd.file.clone(),
-        raw: String::new(),
-        normalized: write_content,
+        raw: "".into(),
+        normalized: write_content.into(),
         bom: String::new(),
         newline: crate::document::NewlineStyle::Lf,
         trailing_newline: write_content_ended_with_newline,
