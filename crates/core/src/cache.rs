@@ -185,6 +185,13 @@ pub(crate) fn invalidate(path: &Path) {
     lock_write().invalidate(&cache_key(path));
 }
 
+/// Paths currently cached by this process, in insertion order (oldest
+/// first). Backs `resources/list`: the server only advertises files it
+/// has actually seen, never a directory scan.
+pub(crate) fn cached_paths() -> Vec<PathBuf> {
+    lock_read().order.iter().cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +295,19 @@ mod tests {
         }
         assert!(state.map.len() <= MAX_ENTRIES);
         assert!(!state.map.contains_key(&first_key.unwrap()));
+    }
+
+    #[test]
+    fn cached_paths_lists_loaded_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listed.txt");
+        write_file(&path, "listed\n");
+        let key = cache_key(&path);
+        assert!(!cached_paths().contains(&key));
+        let _ = load(&path).unwrap();
+        assert!(cached_paths().contains(&key));
+        invalidate(&path);
+        assert!(!cached_paths().contains(&key));
     }
 
     #[test]
