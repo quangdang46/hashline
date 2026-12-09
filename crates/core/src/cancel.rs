@@ -41,8 +41,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
-use std::sync::{LazyLock, Mutex};
 use std::sync::mpsc;
+use std::sync::{LazyLock, Mutex};
 
 use serde_json::Value;
 
@@ -143,11 +143,7 @@ thread_local! {
 /// [`emit_progress`]), and where progress notifications go. The
 /// transport calls this before `handle_request` and [`end_request`]
 /// after it returns.
-pub fn begin_request(
-    id: Option<&Value>,
-    token: Option<Value>,
-    sink: Option<mpsc::Sender<String>>,
-) {
+pub fn begin_request(id: Option<&Value>, token: Option<Value>, sink: Option<mpsc::Sender<String>>) {
     CURRENT_REQUEST.with(|c| *c.borrow_mut() = id.map(cancel_key));
     CURRENT_TOKEN.with(|t| *t.borrow_mut() = token);
     PROGRESS_SINK.with(|s| *s.borrow_mut() = sink);
@@ -209,8 +205,8 @@ pub fn emit_progress(progress: u64, total: u64) {
 
 /// [`emit_progress`] with an optional human-readable `message`.
 pub fn emit_progress_message(progress: u64, total: u64, message: Option<&str>) {
-    let (token, sink) = CURRENT_TOKEN
-        .with(|t| PROGRESS_SINK.with(|s| (t.borrow().clone(), s.borrow().clone())));
+    let (token, sink) =
+        CURRENT_TOKEN.with(|t| PROGRESS_SINK.with(|s| (t.borrow().clone(), s.borrow().clone())));
     let (Some(token), Some(sink)) = (token, sink) else {
         return;
     };
