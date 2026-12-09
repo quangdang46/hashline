@@ -74,10 +74,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
         std::fs::write(&path, content).unwrap();
-        let cmd = crate::cli::StatsCmd {
-            file: path,
-            json,
-        };
+        let cmd = crate::cli::StatsCmd { file: path, json };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut ctx = CommandContext::new(&mut stdout, &mut stderr, OutputMode::Compact);
