@@ -63,12 +63,15 @@ const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 /// window of a patch, and any early return (including `?` on error)
 /// unlocks.
 ///
-/// `Debug` is derived (not hand-written) so the derived impl reads
-/// `inner`: the field exists to own the lock, and the derive is what
-/// keeps it from looking dead to the compiler. Tests also rely on
-/// `FileLock: Debug` for `Result::unwrap_err`.
+/// `Debug` is derived so tests can use `Result::unwrap_err` on lock
+/// results. (The derive does not count as a read for dead-code
+/// analysis, so the field itself carries the allow below.)
 #[derive(Debug)]
 pub struct FileLock {
+    // Held purely for ownership: dropping this field releases the
+    // lock (fd close on Unix, lockfile removal elsewhere). Nothing
+    // ever reads it, which is the whole point of the RAII guard.
+    #[allow(dead_code)]
     inner: imp::Inner,
 }
 
