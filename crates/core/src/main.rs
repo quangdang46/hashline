@@ -463,6 +463,7 @@ fn daemon_route(command: &Commands) -> Option<(&'static str, Value)> {
                 }),
             ))
         }
+        Commands::Search(_) => None, // daemon has no search tool yet; run locally
         Commands::Guide(_) | Commands::Serve(_) | Commands::Mcp(_) | Commands::Update(_) => None,
     }
 }
