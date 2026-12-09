@@ -2437,12 +2437,15 @@ mod tests {
 
     #[test]
     fn resource_uri_round_trips_special_chars() {
+        // `?` is not a legal filename character on Windows, so the
+        // on-disk part of this test uses space + `#` only; `?` is covered
+        // below by the pure encode/decode round-trip.
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a b#c?.txt");
+        let path = dir.path().join("a b#c.txt");
         std::fs::write(&path, "spaced\n").unwrap();
         let uri = resource_uri_for(&path);
         assert!(
-            !uri.contains(' ') && !uri.contains('#') && !uri.contains('?'),
+            !uri.contains(' ') && !uri.contains('#'),
             "special chars must be percent-encoded: {uri}"
         );
         assert_eq!(parse_resource_uri(&uri).unwrap(), path.to_str().unwrap());
@@ -2457,6 +2460,12 @@ mod tests {
                 .contains("|spaced"),
             "encoded URI must read the file"
         );
+        // Pure round-trip (no file involved) for `?` and non-ASCII.
+        for name in ["a?b.txt", "café.txt"] {
+            let uri = resource_uri_for(Path::new(name));
+            assert!(!uri.contains('?'), "{uri}");
+            assert_eq!(parse_resource_uri(&uri).unwrap(), name);
+        }
     }
 
     // ---- bd-mcp-surface-2tv regressions ----------------------------------
