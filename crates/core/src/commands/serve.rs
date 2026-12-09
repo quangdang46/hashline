@@ -677,6 +677,7 @@ fn handle_unix(stream: std::os::unix::net::UnixStream) -> io::Result<()> {
         }
     }
 
+    session.detach_roots();
     drop(out_tx);
     let _ = writer.join();
     Ok(())
