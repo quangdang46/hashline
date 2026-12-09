@@ -39,7 +39,10 @@
 //! cut), block ops whose span cannot be
 //! resolved (or that overlap another op's span, or that an insert
 //! anchors inside of), overlapping ranges, a `DEL.BLK` whose trailing
-//! blank is covered by another op's range, small files (below
+//! blank is covered by a `Delete`, `SWAP`, or deleting block op that
+//! comes later in patch order (a covering `CUT`, an earlier covering
+//! delete, or an `INS.BLK` span streams with the span left
+//! unextended — see [`resolve_block_spans`]), small files (below
 //! `STREAM_PATCH_MIN_LINES` visible lines — the floor is a pure
 //! performance heuristic: on a tiny file the fast path's fixed costs
 //! outrun the clone it saves), and any anchor hash that does not match
@@ -103,7 +106,7 @@
 //! to the LCS rows.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -318,11 +321,19 @@ fn block_group<'a>(g: &'a [&'a Edit]) -> Option<&'a Edit> {
 /// falls back so the normal path can raise its `StaleAnchor`); spans
 /// are resolved on the pre-edit snapshot with the canonical resolver
 /// and clamped to real lines. A `DEL.BLK` also consumes the blank line
-/// after the span, exactly like the normal path — unless that line is
-/// covered by another op's range, in which case the patch falls back:
-/// the normal path errors there when the block op comes first in patch
-/// order (already-deleted) and skips the consume when it comes second,
-/// so neither outcome may be guessed.
+/// after the span, exactly like the normal path — unless another op
+/// already deletes that line, in which case the consume is skipped
+/// and the span is left unextended: the normal path skips the consume
+/// when the covering op comes first in patch order (already-deleted)
+/// and errors when it comes second, so a covering `Delete` (or a
+/// `SWAP`'s delete rows) that comes after the block op still falls
+/// back to let the normal path raise the error, while a `CUT`
+/// covering the blank never errors (it skips already-deleted members)
+/// and an `INS.BLK` span never deletes anything, so neither forces a
+/// fallback. A deleting block span (`SWAP.BLK`/`DEL.BLK`) covering
+/// the blank always overlaps this span — a block span cannot start on
+/// the blank line itself — so the overlap check rejects the patch
+/// either way and the fallback is kept here.
 fn resolve_block_spans(
     groups: &[Vec<&Edit>],
     ctx: &BlockCtx,
@@ -355,20 +366,6 @@ fn resolve_block_spans(
         }
         spans[gi] = Some((start, end));
     }
-    // Lines covered by another op's delete or cut, for the trailing-blank
-    // decision below. Block spans are checked separately (as ranges).
-    let mut covered: HashSet<usize> = HashSet::new();
-    for e in groups.iter().flatten() {
-        match e {
-            Edit::Delete { anchor, .. } => {
-                covered.insert(anchor.line);
-            }
-            Edit::Cut { anchor, end, .. } => {
-                covered.extend(anchor.line..=end.line);
-            }
-            _ => {}
-        }
-    }
     for (gi, g) in groups.iter().enumerate() {
         let Some((start, end)) = spans[gi] else {
             continue;
@@ -379,18 +376,45 @@ fn resolve_block_spans(
         if mode.is_none() && payloads.is_empty() {
             let blank = end + 1;
             if blank <= ctx.total && ctx.lines[blank - 1].trim().is_empty() {
-                let covered_by_other = covered.contains(&blank)
-                    || spans.iter().enumerate().any(|(hj, span)| {
-                        hj != gi
-                            && span
-                                .as_ref()
-                                .map(|(s, e)| blank >= *s && blank <= *e)
-                                .unwrap_or(false)
-                    });
-                if covered_by_other {
-                    return None;
+                // Whether another op deletes the trailing blank, and
+                // whether that forces a fallback (see the doc comment
+                // above). A `Delete` — or a `SWAP`'s delete rows —
+                // covering the blank only forces a fallback when it
+                // comes after this `DEL.BLK` in patch order; a `CUT`
+                // covering the blank never does, and an `INS.BLK`
+                // span is not coverage at all.
+                let mut covered = false;
+                for (hj, h) in groups.iter().enumerate() {
+                    if hj == gi {
+                        continue;
+                    }
+                    if let Some((s, e)) = spans[hj] {
+                        if let Some(Edit::Block { mode: m2, .. }) = block_group(h) {
+                            if m2.is_none() && blank >= s && blank <= e {
+                                return None;
+                            }
+                        }
+                    }
+                    for e in h {
+                        match e {
+                            Edit::Delete { anchor, .. } if anchor.line == blank => {
+                                if hj > gi {
+                                    return None;
+                                }
+                                covered = true;
+                            }
+                            Edit::Cut { anchor, end, .. }
+                                if blank >= anchor.line && blank <= end.line =>
+                            {
+                                covered = true;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                spans[gi] = Some((start, blank));
+                if !covered {
+                    spans[gi] = Some((start, blank));
+                }
             }
         }
     }
@@ -1791,6 +1815,30 @@ mod tests {
         lines.join("\n") + "\n"
     }
 
+    /// 150-line Rust file where a blank line sits *inside* an outer
+    /// block: `fn outer` spans 101..107 and its `if` block spans
+    /// 102..104, so the `if` block's trailing blank (line 105) is inside
+    /// the outer span — the shape where an `INS.BLK` span covers a
+    /// `DEL.BLK` trailing blank.
+    fn blank_inside_outer_content() -> String {
+        let mut lines: Vec<String> = Vec::new();
+        for i in 1..=100 {
+            lines.push(format!("line {i}"));
+        }
+        lines.push("fn outer() {".to_string());
+        lines.push("    if cond {".to_string());
+        lines.push("        let x = 1;".to_string());
+        lines.push("    }".to_string());
+        lines.push(String::new());
+        lines.push("    let y = 2;".to_string());
+        lines.push("}".to_string());
+        lines.push(String::new());
+        for i in 109..=150 {
+            lines.push(format!("line {i}"));
+        }
+        lines.join("\n") + "\n"
+    }
+
     /// Apply the same patch through the normal path and return the
     /// resulting text plus its LCS-diff changeset, for parity checks
     /// against the streaming fast-path.
@@ -2780,6 +2828,107 @@ mod tests {
         );
         assert!(!taken);
         assert_eq!(after, content);
+    }
+
+    #[test]
+    fn stream_block_trailing_blank_covered_by_earlier_delete_streams() {
+        // The mirror of `stream_block_trailing_blank_covered_falls_back`:
+        // the covering `DEL` comes *first* in patch order, so the normal
+        // path skips the `DEL.BLK` consume (already-deleted) instead of
+        // erroring — the span is left unextended and the patch streams.
+        let content = block_content();
+        let patch_text = "DEL 113\nDEL.BLK 107";
+        let (after, _, _dir, cs) =
+            stream_patch_file(&content, patch_text, "a.rs", false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 143);
+        assert_eq!(lines[106], "fn gamma() {");
+        assert_eq!(cs.deleted, vec![107, 108, 109, 110, 111, 112, 113]);
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.rs");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_block_trailing_blank_covered_by_earlier_swap_streams() {
+        // A `SWAP` covering the blank comes first, so the normal path
+        // skips the consume and the patch streams: the swap's
+        // replacement pairs with the deleted span front-to-front,
+        // exactly like the normal path's LCS on the wholesale region.
+        let content = block_content();
+        let patch_text = "SWAP 113:\n+replaced\nDEL.BLK 107";
+        let (after, _, _dir, cs) =
+            stream_patch_file(&content, patch_text, "a.rs", false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 144);
+        assert_eq!(lines[106], "replaced");
+        assert_eq!(lines[107], "fn gamma() {");
+        assert_eq!(cs.deleted, vec![108, 109, 110, 111, 112, 113]);
+        assert_eq!(cs.modified.len(), 1);
+        assert_eq!(cs.modified[0].line, 107);
+        assert_eq!(cs.modified[0].content, "replaced");
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.rs");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_block_trailing_blank_covered_by_cut_streams() {
+        // A `CUT` covering the blank never errors in the normal path —
+        // it skips already-deleted members in either order — so the
+        // patch streams with the `CUT` first.
+        let content = block_content();
+        let patch_text = "CUT 113..113 @a\nDEL.BLK 107";
+        let (after, _, _dir, cs) =
+            stream_patch_file(&content, patch_text, "a.rs", false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 143);
+        assert_eq!(lines[106], "fn gamma() {");
+        assert_eq!(cs.deleted, vec![107, 108, 109, 110, 111, 112, 113]);
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.rs");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_block_trailing_blank_covered_by_cut_streams_either_order() {
+        // Same as above with the `CUT` second: the normal path's `CUT`
+        // still skips the already-deleted blank instead of erroring, so
+        // this streams too.
+        let content = block_content();
+        let patch_text = "DEL.BLK 107\nCUT 113..113 @a";
+        let (after, _, _dir, cs) =
+            stream_patch_file(&content, patch_text, "a.rs", false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 143);
+        assert_eq!(lines[106], "fn gamma() {");
+        assert_eq!(cs.deleted, vec![107, 108, 109, 110, 111, 112, 113]);
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.rs");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_block_trailing_blank_covered_by_ins_blk_span_streams() {
+        // An `INS.BLK` span covering the trailing blank never deletes
+        // it, so it is not coverage at all: the `DEL.BLK` consumes the
+        // blank exactly as if no other block op were there.
+        let content = blank_inside_outer_content();
+        let patch_text = "INS.BLK.POST 101:\n+extra\nDEL.BLK 102";
+        let (after, _, _dir, cs) =
+            stream_patch_file(&content, patch_text, "a.rs", false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 147);
+        assert_eq!(lines[101], "    let y = 2;");
+        assert_eq!(lines[102], "}");
+        assert_eq!(lines[103], "extra");
+        assert_eq!(cs.deleted, vec![102, 103, 104, 105]);
+        assert_eq!(cs.inserted.len(), 1);
+        assert_eq!(cs.inserted[0].line, 104);
+        assert_eq!(cs.inserted[0].content, "extra");
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.rs");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
     }
 
     #[test]
