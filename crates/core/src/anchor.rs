@@ -2,7 +2,7 @@
 
 use crate::document::FileContent;
 use crate::error::HashlineError;
-use crate::hash::{AnchorHash, format_short_hash};
+use crate::hash::{AnchorHash, format_short_hash16};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Anchor {
@@ -282,7 +282,7 @@ fn resolve_qualified(
     for i in lo..=hi {
         let prefix = if i == idx { ">>> " } else { "    " };
         let line_no = i + 1;
-        let hash = format_short_hash(entries[i].short_hash);
+        let hash = format_short_hash16(entries[i].short_hash16);
         let display = if entries[i].content.len() > 80 {
             // Truncate at the last char boundary <= 80 bytes so multi-byte
             // UTF-8 sequences (—, 🔥, résumé) don't cause a panic.
