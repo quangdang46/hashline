@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
+use crate::hash::AnchorHash;
+
 /// A file-level operation that applies to the whole file, not individual lines.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FileOp {
@@ -59,14 +61,14 @@ pub enum Edit {
         /// closer lines (never above this line).
         block_start: Option<usize>,
         /// Optional short-hash expected at the anchor line, from `SWAP N:HH:`.
-        expected_hash: Option<u8>,
+        expected_hash: Option<AnchorHash>,
     },
     Delete {
         anchor: Anchor,
         line_num: usize,
         index: usize,
         /// Optional short-hash expected at the anchor line, from `SWAP N:HH:`.
-        expected_hash: Option<u8>,
+        expected_hash: Option<AnchorHash>,
     },
     /// Deferred block edit (`replace_block N:` / `delete_block N` /
     /// `insert_after_block N:`). The exact line span is unknown at parse
@@ -79,7 +81,7 @@ pub enum Edit {
         index: usize,
         mode: Option<BlockMode>,
         /// Optional short-hash expected at the anchor line, from e.g. `SWAP.BLK 4:ff:`.
-        expected_hash: Option<u8>,
+        expected_hash: Option<AnchorHash>,
     },
     /// `CUT N..=M @name` — capture original lines N..=M into a named
     /// register (or the anonymous register when `register` is `None`) and
@@ -92,7 +94,7 @@ pub enum Edit {
         index: usize,
         register: Option<String>,
         /// Optional short-hash expected at the first anchor line, from e.g. `CUT 5:aa..9:`.
-        expected_hash: Option<u8>,
+        expected_hash: Option<AnchorHash>,
     },
     /// `PUT @name <N:` — insert the lines captured earlier in the same
     /// patch into a named (or anonymous) register before line `N`.
@@ -128,7 +130,7 @@ pub struct ParsedRange {
     /// Optional short-hash bound to the END anchor, from syntax like
     /// `DEL 2:d4..4:ee` where `:ee` follows the end line number. Verified
     /// against the last line of the expanded range at apply time.
-    pub end_hash: Option<u8>,
+    pub end_hash: Option<AnchorHash>,
 }
 
 /// Resolved 1-indexed inclusive line span of a block target.
