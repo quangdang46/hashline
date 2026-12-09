@@ -14,6 +14,9 @@ Format: grouped by release tag (newest first). `Thanks` credits non-maintainer c
 
 ## [Unreleased]
 
+### Performance
+- **`FileContent` no longer copies the file twice on load** — `raw` and `normalized` are `Arc<str>` now, and for a plain LF file with no BOM (the common case) they share one allocation instead of two full-file memcpys. CRLF/BOM files still get separate allocations. The drift check before a patch write now streams the on-disk bytes in 64 KiB chunks instead of `fs::read`-ing a second full-file buffer (twice under `--safe`), with the same byte-exact fail-loud guarantee and an early exit on the first differing chunk.
+
 ### Changed
 - **Anchors are now 16-bit (v2, `N:hhhh`)** — `read`, `search`, `verify`, `find-block`, `write`, MCP `read`, `Editor`, and patch output (verbose, JSON changed rows, `--emit-anchors`) all emit 4-hex line hashes instead of 2-hex. The v2 value is the low 16 bits of the same xxh32, so a v2 hash's low byte is the old v1 hash; collision probability per pair drops from ~1/256 to ~1/65536. The parser still accepts legacy `N:hh` anchors (dual format), so old scripts and pasted `read` output keep working.
 
