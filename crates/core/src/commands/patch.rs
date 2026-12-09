@@ -106,6 +106,27 @@ pub fn run<W: Write, E: Write>(
         });
     }
 
+    // Opt-in (issue #119): also hand back fresh anchors so the caller can
+    // chain a follow-up edit without an extra `read` round-trip. Flag or
+    // `HASHLINE_RETURN_ANCHORS=1`. Off by default to keep output token-minimal.
+    // Resolved here (before the clone/hash passes) so the streaming
+    // fast-path below can decide without paying for them.
+    let emit_anchors = cmd.emit_anchors || emit_anchors_from_env();
+    // Streaming fast-path (issue #132): a single simple op on a large LF
+    // file is streamed line-by-line to an atomic temp file instead of
+    // cloning the whole file, hashing every line, and joining it back.
+    // Returns Some(changeset) when taken; None falls through to the
+    // normal path. Verbose mode is excluded by eligibility (it dumps
+    // the full file from `lines`).
+    if !cmd.dry_run {
+        if let Some(changeset) = crate::commands::stream_patch::try_stream_patch(
+            ctx, &cmd, &fc, &edits, emit_anchors,
+        )? {
+            render_patch_output(ctx, &cmd, &changeset, emit_anchors, None)?;
+            return Ok(());
+        }
+    }
+
     // Split on newlines. Drop the trailing empty segment that split('\n')
     // produces when a file ends with '\n' — we add it back on join.
     let mut lines: Vec<String> = split_normalized(text);
@@ -121,12 +142,6 @@ pub fn run<W: Write, E: Write>(
     } else {
         fc.lines_without_hashes()
     };
-    // Opt-in (issue #119): also hand back fresh anchors so the caller can
-    // chain a follow-up edit without an extra `read` round-trip. Flag or
-    // `HASHLINE_RETURN_ANCHORS=1`. Off by default to keep output token-minimal.
-    // Resolved before apply so the changeset knows whether to pay for the
-    // full-file anchor listing.
-    let emit_anchors = cmd.emit_anchors || emit_anchors_from_env();
     // Dry-run only needs the applied lines for `format_diff` — skip the
     // changeset diff, result-file hash, and anchor listing entirely.
     let changeset = if cmd.dry_run {
@@ -224,174 +239,191 @@ pub fn run<W: Write, E: Write>(
     // of a silent OK.
     write_patch_output(&cmd.file, &final_text, &fc, cmd.safe)?;
 
-    // Render output based on output mode.
-    match ctx.output_mode() {
-        crate::context::OutputMode::Compact => {
-            // Agent-native: OK header + changed lines only
-            let path = crate::output::escape_compact_field(&cmd.file.display().to_string());
-            let changed_count =
-                changeset.modified.len() + changeset.inserted.len() + changeset.deleted.len();
-            writeln!(
-                ctx.stdout(),
-                "OK {}#{} edits={} changed={}",
-                path,
-                changeset.file_hash,
-                changeset.edits_applied,
-                changed_count,
-            )?;
-            for line in &changeset.modified {
-                writeln!(
-                    ctx.stdout(),
-                    "~{}:{}|{}",
-                    line.line,
-                    line.hash,
-                    line.content
-                )?;
-            }
-            for line in &changeset.inserted {
-                writeln!(
-                    ctx.stdout(),
-                    "+{}:{}|{}",
-                    line.line,
-                    line.hash,
-                    line.content
-                )?;
-            }
-            for &line_num in &changeset.deleted {
-                writeln!(ctx.stdout(), "-{}", line_num)?;
-            }
-            if emit_anchors {
-                write_updated_anchors(ctx.stdout(), &cmd.file.display().to_string(), &changeset)?;
-            }
-        }
-        crate::context::OutputMode::Verbose => {
-            // Human-readable: full file dump (old default)
-            writeln!(
-                ctx.stdout(),
-                "[{}#{}]",
-                cmd.file.display(),
-                changeset.file_hash
-            )?;
-            use crate::hash::write_short_hash_bytes;
-            let mut hash_buf = [0u8; 2];
-            for (i, content) in lines.iter().enumerate() {
-                let short = crate::hash::short_hash_value_indexed(content, i + 1);
-                write_short_hash_bytes(&mut hash_buf, short);
-                let hash_str = unsafe { std::str::from_utf8_unchecked(&hash_buf) };
-                writeln!(ctx.stdout(), "{}:{}|{}", i + 1, hash_str, content)?;
-            }
-        }
-        crate::context::OutputMode::Json => {
-            // Structured JSON with changed lines
-            let changed: Vec<serde_json::Value> = changeset
-                .modified
-                .iter()
-                .map(|l| {
-                    serde_json::json!({
-                        "type": "modified",
-                        "line": l.line,
-                        "hash": l.hash,
-                        "content": l.content,
-                    })
-                })
-                .chain(changeset.inserted.iter().map(|l| {
-                    serde_json::json!({
-                        "type": "inserted",
-                        "line": l.line,
-                        "hash": l.hash,
-                        "content": l.content,
-                    })
-                }))
-                .chain(changeset.deleted.iter().map(|&n| {
-                    serde_json::json!({
-                        "type": "deleted",
-                        "line": n,
-                    })
-                }))
-                .collect();
-            if emit_anchors {
-                // `updated_anchors`: full fresh anchor listing in `read`
-                // JSON shape ({n, hash, content}) so agents can chain edits
-                // without an extra `read` call (issue #119). Streamed
-                // piecewise — it is a whole-file listing, and a
-                // Vec<serde_json::Value> for it cost ~1GB of peak RSS on
-                // large files (same fix as `read --json`, commit 6adfc1a).
-                // serde_json's Map is a BTreeMap, so keys serialize in
-                // sorted order; the byte layout below matches
-                // `to_string` of the equivalent `json!` object exactly.
-                let out = ctx.stdout();
-                write!(out, "{{\"changed\":")?;
-                serde_json::to_writer(&mut *out, &changed)?;
-                write!(out, ",\"edits_applied\":{}", changeset.edits_applied)?;
-                write!(out, ",\"file\":")?;
-                serde_json::to_writer(&mut *out, &cmd.file.display().to_string())?;
-                write!(out, ",\"hash\":")?;
-                serde_json::to_writer(&mut *out, &changeset.file_hash)?;
-                write!(out, ",\"success\":true,\"updated_anchors\":[")?;
-                for (idx, l) in changeset.updated_anchors.iter().enumerate() {
-                    if idx > 0 {
-                        out.write_all(b",")?;
-                    }
-                    write!(out, "{{\"content\":")?;
-                    serde_json::to_writer(&mut *out, &l.content)?;
-                    write!(out, ",\"hash\":")?;
-                    serde_json::to_writer(&mut *out, &l.hash)?;
-                    write!(out, ",\"n\":{}}}", l.line)?;
-                }
-                writeln!(out, "]}}")?;
-            } else {
-                let payload = serde_json::json!({
-                    "success": true,
-                    "file": cmd.file.display().to_string(),
-                    "hash": changeset.file_hash,
-                    "edits_applied": changeset.edits_applied,
-                    "changed": changed,
-                });
-                writeln!(ctx.stdout(), "{}", serde_json::to_string(&payload)?)?;
-            }
-        }
-        crate::context::OutputMode::Ndjson => {
-            // Same as compact for now
-            let path = crate::output::escape_compact_field(&cmd.file.display().to_string());
-            let changed_count =
-                changeset.modified.len() + changeset.inserted.len() + changeset.deleted.len();
-            writeln!(
-                ctx.stdout(),
-                "OK {}#{} edits={} changed={}",
-                path,
-                changeset.file_hash,
-                changeset.edits_applied,
-                changed_count,
-            )?;
-            for line in &changeset.modified {
-                writeln!(
-                    ctx.stdout(),
-                    "~{}:{}|{}",
-                    line.line,
-                    line.hash,
-                    line.content
-                )?;
-            }
-            for line in &changeset.inserted {
-                writeln!(
-                    ctx.stdout(),
-                    "+{}:{}|{}",
-                    line.line,
-                    line.hash,
-                    line.content
-                )?;
-            }
-            for &line_num in &changeset.deleted {
-                writeln!(ctx.stdout(), "-{}", line_num)?;
-            }
-            if emit_anchors {
-                write_updated_anchors(ctx.stdout(), &cmd.file.display().to_string(), &changeset)?;
-            }
-        }
-    }
+    render_patch_output(ctx, &cmd, &changeset, emit_anchors, Some(&lines))?;
 
     Ok(())
 }
+
+/// Render a patch result (compact / verbose / JSON / NDJSON) from a
+/// [`ChangeSet`]. Shared by the normal apply path (which passes the full
+/// mutated line list, needed for the verbose full-file dump) and the
+/// streaming fast-path (which passes `None` — verbose mode is excluded
+/// from the fast-path, so the verbose arm never runs with `None`).
+fn render_patch_output<W: Write, E: Write>(
+    ctx: &mut CommandContext<'_, W, E>,
+    cmd: &PatchCmd,
+    changeset: &ChangeSet,
+    emit_anchors: bool,
+    lines: Option<&[String]>,
+) -> Result<(), HashlineError> {
+// Render output based on output mode.
+match ctx.output_mode() {
+    crate::context::OutputMode::Compact => {
+        // Agent-native: OK header + changed lines only
+        let path = crate::output::escape_compact_field(&cmd.file.display().to_string());
+        let changed_count =
+            changeset.modified.len() + changeset.inserted.len() + changeset.deleted.len();
+        writeln!(
+            ctx.stdout(),
+            "OK {}#{} edits={} changed={}",
+            path,
+            changeset.file_hash,
+            changeset.edits_applied,
+            changed_count,
+        )?;
+        for line in &changeset.modified {
+            writeln!(
+                ctx.stdout(),
+                "~{}:{}|{}",
+                line.line,
+                line.hash,
+                line.content
+            )?;
+        }
+        for line in &changeset.inserted {
+            writeln!(
+                ctx.stdout(),
+                "+{}:{}|{}",
+                line.line,
+                line.hash,
+                line.content
+            )?;
+        }
+        for &line_num in &changeset.deleted {
+            writeln!(ctx.stdout(), "-{}", line_num)?;
+        }
+        if emit_anchors {
+            write_updated_anchors(ctx.stdout(), &cmd.file.display().to_string(), &changeset)?;
+        }
+    }
+    crate::context::OutputMode::Verbose => {
+        // Human-readable: full file dump (old default)
+        writeln!(
+            ctx.stdout(),
+            "[{}#{}]",
+            cmd.file.display(),
+            changeset.file_hash
+        )?;
+        use crate::hash::write_short_hash_bytes;
+        let mut hash_buf = [0u8; 2];
+        for (i, content) in lines.expect("verbose patch output needs the full line list").iter().enumerate() {
+            let short = crate::hash::short_hash_value_indexed(content, i + 1);
+            write_short_hash_bytes(&mut hash_buf, short);
+            let hash_str = unsafe { std::str::from_utf8_unchecked(&hash_buf) };
+            writeln!(ctx.stdout(), "{}:{}|{}", i + 1, hash_str, content)?;
+        }
+    }
+    crate::context::OutputMode::Json => {
+        // Structured JSON with changed lines
+        let changed: Vec<serde_json::Value> = changeset
+            .modified
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "type": "modified",
+                    "line": l.line,
+                    "hash": l.hash,
+                    "content": l.content,
+                })
+            })
+            .chain(changeset.inserted.iter().map(|l| {
+                serde_json::json!({
+                    "type": "inserted",
+                    "line": l.line,
+                    "hash": l.hash,
+                    "content": l.content,
+                })
+            }))
+            .chain(changeset.deleted.iter().map(|&n| {
+                serde_json::json!({
+                    "type": "deleted",
+                    "line": n,
+                })
+            }))
+            .collect();
+        if emit_anchors {
+            // `updated_anchors`: full fresh anchor listing in `read`
+            // JSON shape ({n, hash, content}) so agents can chain edits
+            // without an extra `read` call (issue #119). Streamed
+            // piecewise — it is a whole-file listing, and a
+            // Vec<serde_json::Value> for it cost ~1GB of peak RSS on
+            // large files (same fix as `read --json`, commit 6adfc1a).
+            // serde_json's Map is a BTreeMap, so keys serialize in
+            // sorted order; the byte layout below matches
+            // `to_string` of the equivalent `json!` object exactly.
+            let out = ctx.stdout();
+            write!(out, "{{\"changed\":")?;
+            serde_json::to_writer(&mut *out, &changed)?;
+            write!(out, ",\"edits_applied\":{}", changeset.edits_applied)?;
+            write!(out, ",\"file\":")?;
+            serde_json::to_writer(&mut *out, &cmd.file.display().to_string())?;
+            write!(out, ",\"hash\":")?;
+            serde_json::to_writer(&mut *out, &changeset.file_hash)?;
+            write!(out, ",\"success\":true,\"updated_anchors\":[")?;
+            for (idx, l) in changeset.updated_anchors.iter().enumerate() {
+                if idx > 0 {
+                    out.write_all(b",")?;
+                }
+                write!(out, "{{\"content\":")?;
+                serde_json::to_writer(&mut *out, &l.content)?;
+                write!(out, ",\"hash\":")?;
+                serde_json::to_writer(&mut *out, &l.hash)?;
+                write!(out, ",\"n\":{}}}", l.line)?;
+            }
+            writeln!(out, "]}}")?;
+        } else {
+            let payload = serde_json::json!({
+                "success": true,
+                "file": cmd.file.display().to_string(),
+                "hash": changeset.file_hash,
+                "edits_applied": changeset.edits_applied,
+                "changed": changed,
+            });
+            writeln!(ctx.stdout(), "{}", serde_json::to_string(&payload)?)?;
+        }
+    }
+    crate::context::OutputMode::Ndjson => {
+        // Same as compact for now
+        let path = crate::output::escape_compact_field(&cmd.file.display().to_string());
+        let changed_count =
+            changeset.modified.len() + changeset.inserted.len() + changeset.deleted.len();
+        writeln!(
+            ctx.stdout(),
+            "OK {}#{} edits={} changed={}",
+            path,
+            changeset.file_hash,
+            changeset.edits_applied,
+            changed_count,
+        )?;
+        for line in &changeset.modified {
+            writeln!(
+                ctx.stdout(),
+                "~{}:{}|{}",
+                line.line,
+                line.hash,
+                line.content
+            )?;
+        }
+        for line in &changeset.inserted {
+            writeln!(
+                ctx.stdout(),
+                "+{}:{}|{}",
+                line.line,
+                line.hash,
+                line.content
+            )?;
+        }
+        for &line_num in &changeset.deleted {
+            writeln!(ctx.stdout(), "-{}", line_num)?;
+        }
+        if emit_anchors {
+            write_updated_anchors(ctx.stdout(), &cmd.file.display().to_string(), &changeset)?;
+        }
+    }
+}
+
+}
+
 
 /// True when `HASHLINE_RETURN_ANCHORS` is set to a truthy value
 /// (`1`, `true`, `yes`, `on`). Lets agents opt in without touching argv.
