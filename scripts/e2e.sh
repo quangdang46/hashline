@@ -51,11 +51,17 @@ assert_ne() {
 }
 
 assert_contains() {
-    if printf '%s' "$2" | grep -qF -- "$3"; then _ok; else _fail "$1" "contains '$3'" "$2"; fi
+    # NOTE: grep reads the haystack from a here-string, not a printf
+    # pipe: with `set -o pipefail`, `printf ... | grep -qF` fails when
+    # grep matches early in a large output (grep exits, printf gets
+    # SIGPIPE, the pipeline status is 141) even though the match was
+    # found. The progress-on-read case (a ~600 KB read result with the
+    # notifications at the top) hit exactly that.
+    if grep -qF -- "$3" <<< "$2"; then _ok; else _fail "$1" "contains '$3'" "$2"; fi
 }
 
 assert_not_contains() {
-    if printf '%s' "$2" | grep -qF -- "$3"; then _fail "$1" "does NOT contain '$3'" "$2"; else _ok; fi
+    if grep -qF -- "$3" <<< "$2"; then _fail "$1" "does NOT contain '$3'" "$2"; else _ok; fi
 }
 
 assert_exit() {
