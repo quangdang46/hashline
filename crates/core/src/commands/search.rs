@@ -4,14 +4,14 @@ use crate::cli::SearchCmd;
 use crate::context::CommandContext;
 use crate::document::FileContent;
 use crate::error::HashlineError;
-use crate::hash::{format_short_hash, short_hash_value_indexed, write_short_hash_bytes};
+use crate::hash::{format_short_hash16, short_hash_value16_indexed, write_short_hash16_bytes};
 
 /// `hashline search <file> <pattern>` — find lines and return their
-/// anchors (`N:hh`) directly, so an agent never has to `read` a whole
+/// anchors (`N:hhhh`) directly, so an agent never has to `read` a whole
 /// file and map grep output back to line numbers by hand.
 ///
 /// Text mode: `OK file=<path> matches=<n> file_lines=<total>` then one
-/// `N:hh|content` row per match. JSON mode: the same matches as
+/// `N:hhhh|content` row per match. JSON mode: the same matches as
 /// `[{n, hash, content}]` plus the full-file `hash`.
 ///
 /// Matching is a plain substring by default; `--regex` treats the
@@ -41,7 +41,7 @@ pub fn run<W: Write, E: Write>(
             break;
         };
         if matcher.is_match(content) {
-            matches.push((line_no, content, short_hash_value_indexed(content, line_no)));
+            matches.push((line_no, content, short_hash_value16_indexed(content, line_no)));
             if matches.len() >= limit {
                 break;
             }
@@ -64,7 +64,7 @@ pub fn run<W: Write, E: Write>(
             write!(out, "{{\"content\":")?;
             serde_json::to_writer(&mut *out, content)?;
             write!(out, ",\"hash\":")?;
-            serde_json::to_writer(&mut *out, &format_short_hash(*short_hash))?;
+            serde_json::to_writer(&mut *out, &format_short_hash16(*short_hash))?;
             write!(out, ",\"n\":{}}}", line_no)?;
         }
         writeln!(out, "]}}")?;
@@ -76,9 +76,9 @@ pub fn run<W: Write, E: Write>(
             matches.len(),
             total
         )?;
-        let mut hash_buf = [0u8; 2];
+        let mut hash_buf = [0u8; 4];
         for (line_no, content, short_hash) in &matches {
-            write_short_hash_bytes(&mut hash_buf, *short_hash);
+            write_short_hash16_bytes(&mut hash_buf, *short_hash);
             let hash_str = unsafe { std::str::from_utf8_unchecked(&hash_buf) };
             writeln!(ctx.stdout(), "{}:{}|{}", line_no, hash_str, content)?;
         }
