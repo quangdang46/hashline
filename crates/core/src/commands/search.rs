@@ -41,7 +41,11 @@ pub fn run<W: Write, E: Write>(
             break;
         };
         if matcher.is_match(content) {
-            matches.push((line_no, content, short_hash_value16_indexed(content, line_no)));
+            matches.push((
+                line_no,
+                content,
+                short_hash_value16_indexed(content, line_no),
+            ));
             if matches.len() >= limit {
                 break;
             }
