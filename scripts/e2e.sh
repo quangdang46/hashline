@@ -1112,9 +1112,21 @@ case_outline_unsupported() {
 # MCP stdio
 # ═════════════════════════════════════════════════════════════════════
 
+# Frame one JSON-RPC message the way a real MCP client sends it:
+# a Content-Length header (byte length), a blank line, then exactly
+# that many bytes of JSON. Multi-message cases pipe several frames.
+mcp_frame() {
+    local payload="$1" len
+    len=$(printf '%s' "$payload" | wc -c); len=${len//[[:space:]]/}
+    printf 'Content-Length: %d\r\n\r\n%s' "$len" "$payload"
+}
+
 mcp_call() {
-    local payload="$1"
-    printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload" | "$HASHLINE" mcp 2>/dev/null
+    # The server parses the frame now: a -32700 here means the frame
+    # itself was rejected. Cases assert its absence (a -32700 must never
+    # precede the real response); the assertion lives in the case body,
+    # not here, because _fail inside a command substitution is lost.
+    mcp_frame "$1" | "$HASHLINE" mcp 2>/dev/null
 }
 
 case_mcp_ins_stale() {
@@ -1126,6 +1138,7 @@ gamma"
     for op in INS.PRE INS.POST; do
         req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"patch\",\"arguments\":{\"file\":\"$WORK/f.txt\",\"patch\":\"$op 2:$stale:\\n+added\"}}}"
         OUT=$(mcp_call "$req")
+        assert_not_contains "MCP $op stale has no -32700" "$OUT" '"code":-32700'
         assert_contains "MCP $op stale isError" "$OUT" '"isError":true'
         assert_contains "MCP $op stale message" "$OUT" "changed since last read"
     done
@@ -1138,6 +1151,7 @@ gamma"
     local req
     req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"patch\",\"arguments\":{\"file\":\"$WORK/f.txt\",\"patch\":\"INS.PRE $(anchor f.txt 2):\\n+added\"}}}"
     OUT=$(mcp_call "$req")
+    assert_not_contains "MCP valid INS has no -32700" "$OUT" '"code":-32700'
     assert_not_contains "MCP valid INS has no error" "$OUT" '"isError":true'
     assert_contains "MCP valid INS wrote file" "$(cat "$WORK/f.txt")" "added"
 }
@@ -1147,6 +1161,7 @@ case_mcp_read() {
 b"
     local req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"file\":\"$WORK/f.txt\"}}}"
     OUT=$(mcp_call "$req")
+    assert_not_contains "MCP read has no -32700" "$OUT" '"code":-32700'
     assert_contains "MCP read content" "$OUT" "a"
     assert_not_contains "MCP read no error" "$OUT" '"isError":true'
 }
@@ -1328,6 +1343,7 @@ via-daemon"
 case_mcp_write_tool() {
     local req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"write\",\"arguments\":{\"file\":\"$WORK/m.txt\",\"content\":\"mcp-write\"}}}"
     OUT=$(mcp_call "$req")
+    assert_not_contains "MCP write has no -32700" "$OUT" '"code":-32700'
     assert_not_contains "MCP write no error" "$OUT" '"isError":true'
     assert_file "MCP write content" "$WORK/m.txt" "mcp-write"
 }
@@ -1336,10 +1352,12 @@ case_mcp_remove_rename_tools() {
     mk rm.txt "x"; mk rn.txt "y"
     local req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"remove_file\",\"arguments\":{\"file\":\"$WORK/rm.txt\"}}}"
     OUT=$(mcp_call "$req")
+    assert_not_contains "MCP remove_file has no -32700" "$OUT" '"code":-32700'
     assert_not_contains "MCP remove_file no error" "$OUT" '"isError":true'
     if [ -e "$WORK/rm.txt" ]; then _fail "MCP remove_file deleted file"; else _ok; fi
     req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"rename_file\",\"arguments\":{\"src\":\"$WORK/rn.txt\",\"dst\":\"$WORK/rn2.txt\"}}}"
     OUT=$(mcp_call "$req")
+    assert_not_contains "MCP rename_file has no -32700" "$OUT" '"code":-32700'
     assert_not_contains "MCP rename_file no error" "$OUT" '"isError":true'
     assert_file "MCP rename_file content" "$WORK/rn2.txt" "y"
 }
@@ -1351,6 +1369,7 @@ case_mcp_remove_rename_tools() {
 case_mcp_prompts_list() {
     local req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/list\"}"
     OUT=$(mcp_call "$req")
+    assert_not_contains "MCP prompts/list has no -32700" "$OUT" '"code":-32700'
     assert_contains "MCP prompts/list edit-with-anchors" "$OUT" "edit-with-anchors"
     assert_contains "MCP prompts/list multi-file-edit" "$OUT" "multi-file-edit"
     assert_contains "MCP prompts/list find-and-patch" "$OUT" "find-and-patch"
@@ -1359,6 +1378,7 @@ case_mcp_prompts_list() {
 case_mcp_prompts_get() {
     local req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":\"edit-with-anchors\",\"arguments\":{\"file\":\"src/x.rs\",\"goal\":\"rename the helper\"}}}"
     OUT=$(mcp_call "$req")
+    assert_not_contains "MCP prompts/get has no -32700" "$OUT" '"code":-32700'
     assert_contains "MCP prompts/get file substituted" "$OUT" "src/x.rs"
     assert_contains "MCP prompts/get goal substituted" "$OUT" "rename the helper"
     assert_contains "MCP prompts/get references read tool" "$OUT" "read"
@@ -1377,6 +1397,7 @@ case_mcp_progress_on_read() {
     seq 1 20000 > "$WORK/big.txt"
     local req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"file\":\"$WORK/big.txt\"},\"_meta\":{\"progressToken\":\"tok-1\"}}}"
     OUT=$(mcp_call "$req")
+    assert_not_contains "MCP progress has no -32700" "$OUT" '"code":-32700'
     assert_contains "MCP progress notification emitted" "$OUT" "notifications/progress"
     assert_contains "MCP progress carries the supplied token" "$OUT" "tok-1"
     assert_contains "MCP progress final tick" "$OUT" '"progress":20000'
@@ -1406,9 +1427,77 @@ case_mcp_roots_list_response_routed() {
 case_mcp_initialize_with_roots_capability() {
     local req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"roots\":{\"listChanged\":true}},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"0\"}}}"
     OUT=$(mcp_call "$req")
+    assert_not_contains "MCP initialize has no -32700" "$OUT" '"code":-32700'
     assert_contains "MCP initialize with roots capability answers protocolVersion" "$OUT" '"protocolVersion":"2024-11-05"'
     assert_contains "MCP initialize advertises tools capability" "$OUT" '"tools":{}'
     assert_contains "MCP initialize advertises resources capability" "$OUT" '"resources":{}'
+}
+
+# Framing (issue #133): a framed request is answered with no -32700
+# before the real response — the header line is parsed, not answered
+# as a malformed line the way the old line reader did.
+case_mcp_framed_request() {
+    local req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"0\"}}}"
+    OUT=$(mcp_call "$req")
+    assert_not_contains "MCP framed request has no -32700" "$OUT" '"code":-32700'
+    assert_contains "MCP framed request answers protocolVersion" "$OUT" '"protocolVersion":"2024-11-05"'
+    assert_contains "MCP framed request echoes id" "$OUT" '"id":1'
+}
+
+# Framing: a framed notifications/cancelled is consumed like a
+# line-delimited one — the request with that id answers -32800.
+case_mcp_framed_cancelled_request() {
+    local cancel="{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}"
+    local req="{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}"
+    OUT=$( { mcp_frame "$cancel"; mcp_frame "$req"; } | "$HASHLINE" mcp 2>/dev/null)
+    assert_contains "MCP framed cancelled request answers -32800" "$OUT" '"code":-32800'
+    assert_not_contains "MCP framed cancelled has no -32700" "$OUT" '"code":-32700'
+}
+
+# Framing: a framed roots/list_changed notification is consumed
+# silently, like the line-delimited one.
+case_mcp_framed_roots_list_changed() {
+    local note="{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}"
+    OUT=$(mcp_frame "$note" | "$HASHLINE" mcp 2>/dev/null)
+    assert_eq "MCP framed roots list_changed produces no output" "" "$OUT"
+}
+
+# Framing: line-delimited and framed messages mix in one stream, in
+# order — backward compatibility for clients that do not frame.
+case_mcp_framed_mixed_modes() {
+    local line_req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    local framed_req="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+    OUT=$( { printf '%s\n' "$line_req"; mcp_frame "$framed_req"; } | "$HASHLINE" mcp 2>/dev/null)
+    assert_contains "MCP mixed modes answers line-delimited id" "$OUT" '"id":1'
+    assert_contains "MCP mixed modes answers framed id" "$OUT" '"id":2'
+    assert_not_contains "MCP mixed modes has no -32700" "$OUT" '"code":-32700'
+}
+
+# Framing: a pretty-printed (multi-line) body is read by length, not
+# by newline — line-delimited reading could never carry this.
+case_mcp_framed_multiline_body() {
+    local req=$'{\n  "jsonrpc": "2.0",\n  "id": 3,\n  "method": "ping"\n}'
+    OUT=$(mcp_frame "$req" | "$HASHLINE" mcp 2>/dev/null)
+    assert_contains "MCP framed multiline body answers id" "$OUT" '"id":3'
+    assert_not_contains "MCP framed multiline body has no -32700" "$OUT" '"code":-32700'
+}
+
+# Framing: an unparseable Content-Length fails loudly with one -32700
+# and the reader ends — the frame boundary is unknown, so the body
+# must NOT execute as a standalone message afterwards.
+case_mcp_bad_content_length() {
+    OUT=$(printf 'Content-Length: abc\r\n\r\n{"jsonrpc":"2.0","id":9,"method":"ping"}' | "$HASHLINE" mcp 2>/dev/null)
+    assert_contains "MCP bad Content-Length answers -32700" "$OUT" '"code":-32700'
+    assert_not_contains "MCP bad Content-Length body is not executed" "$OUT" '"id":9'
+    assert_not_contains "MCP bad Content-Length has no result" "$OUT" '"result"'
+}
+
+# Framing: a Content-Length past the 16 MiB frame limit is refused
+# with one -32700 (same cap as the HTTP transport) and the reader ends.
+case_mcp_content_length_too_large() {
+    OUT=$(printf 'Content-Length: 16777217\r\n\r\n{}' | "$HASHLINE" mcp 2>/dev/null)
+    assert_contains "MCP oversized Content-Length answers -32700" "$OUT" '"code":-32700'
+    assert_not_contains "MCP oversized Content-Length has no result" "$OUT" '"result"'
 }
 
 case_env_return_anchors() {
@@ -1539,6 +1628,13 @@ t "mcp: progress on read"                case_mcp_progress_on_read
   t "mcp: roots list_changed notification" case_mcp_roots_list_changed_notification
   t "mcp: roots/list response routed"     case_mcp_roots_list_response_routed
   t "mcp: initialize with roots cap"      case_mcp_initialize_with_roots_capability
+  t "mcp: framed request"                 case_mcp_framed_request
+  t "mcp: framed cancelled request"       case_mcp_framed_cancelled_request
+  t "mcp: framed roots list_changed"      case_mcp_framed_roots_list_changed
+  t "mcp: framed mixed modes"             case_mcp_framed_mixed_modes
+  t "mcp: framed multiline body"          case_mcp_framed_multiline_body
+  t "mcp: bad Content-Length"             case_mcp_bad_content_length
+  t "mcp: Content-Length too large"       case_mcp_content_length_too_large
 
 t "anchors: qualified SWAP no warning"   case_swap_qualified_no_hashless_warning
 t "anchors: bare DEL warns"              case_del_bare_warns_hashless
