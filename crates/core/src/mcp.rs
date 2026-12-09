@@ -1988,7 +1988,10 @@ mod tests {
             "{stale_result}"
         );
         assert_eq!(stale_result["structuredContent"]["stale"], 1);
-        assert_eq!(stale_result["structuredContent"]["results"][0]["status"], "STALE");
+        assert_eq!(
+            stale_result["structuredContent"]["results"][0]["status"],
+            "STALE"
+        );
     }
 
     #[test]
