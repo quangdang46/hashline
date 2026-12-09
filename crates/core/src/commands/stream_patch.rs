@@ -735,7 +735,7 @@ pub(crate) fn try_stream_patch<W: Write, E: Write>(
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_stream_op, try_stream_patch};
+    use super::{classify_stream_ops, try_stream_patch};
     use crate::context::{CommandContext, OutputMode};
     use crate::document::FileContent;
     use crate::parser::parse_patch;
@@ -844,9 +844,10 @@ mod tests {
     #[test]
     fn classify_swap_single_line() {
         let (edits, _, _, _) = parse_patch("SWAP 5:\n+replaced");
-        let op = classify_stream_op(&edits).unwrap();
+        let ops = classify_stream_ops(&edits).unwrap();
+        assert_eq!(ops.len(), 1);
         assert!(matches!(
-            op,
+            ops[0],
             super::StreamOp::Swap {
                 start: 5,
                 end: 5,
@@ -858,8 +859,10 @@ mod tests {
     #[test]
     fn classify_delete_range_and_insert() {
         let (edits, _, _, _) = parse_patch("DEL 2..4");
+        let ops = classify_stream_ops(&edits).unwrap();
+        assert_eq!(ops.len(), 1);
         assert!(matches!(
-            classify_stream_op(&edits).unwrap(),
+            ops[0],
             super::StreamOp::Delete {
                 start: 2,
                 end: 4,
@@ -867,19 +870,30 @@ mod tests {
             }
         ));
         let (edits, _, _, _) = parse_patch("INS.POST 3:\n+new");
+        let ops = classify_stream_ops(&edits).unwrap();
+        assert_eq!(ops.len(), 1);
         assert!(matches!(
-            classify_stream_op(&edits).unwrap(),
+            ops[0],
             super::StreamOp::InsertAfter { line: 3, .. }
         ));
     }
 
     #[test]
-    fn classify_rejects_multi_op_and_unequal_swap() {
+    fn classify_accepts_multi_op_and_rejects_unequal_swap() {
         let (edits, _, _, _) = parse_patch("SWAP 2:\n+a\nSWAP 5:\n+b");
-        assert!(classify_stream_op(&edits).is_none());
+        let ops = classify_stream_ops(&edits).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(matches!(
+            ops[0],
+            super::StreamOp::Swap { start: 2, .. }
+        ));
+        assert!(matches!(
+            ops[1],
+            super::StreamOp::Swap { start: 5, .. }
+        ));
         // 2 replacements for 1 deleted line: not 1-for-1.
         let (edits, _, _, _) = parse_patch("SWAP 2:\n+a\n+b");
-        assert!(classify_stream_op(&edits).is_none());
+        assert!(classify_stream_ops(&edits).is_none());
     }
 
     #[test]
@@ -1077,4 +1091,157 @@ mod tests {
         let cs = try_stream_patch(&mut ctx, &cmd, &fc, &edits, false).unwrap();
         assert!(cs.is_none());
     }
+    #[test]
+    fn stream_multi_op_two_swaps() {
+        let content = big_content(150);
+        let patch_text = "SWAP 20:\n+twenty\nSWAP 100:\n+hundred";
+        let (after, path, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 150);
+        assert_eq!(lines[19], "twenty");
+        assert_eq!(lines[99], "hundred");
+        assert_eq!(cs.edits_applied, 2);
+        assert_eq!(cs.modified.len(), 2);
+        assert_eq!(cs.modified[0].line, 20);
+        assert_eq!(cs.modified[0].content, "twenty");
+        assert_eq!(cs.modified[1].line, 100);
+        assert_eq!(cs.modified[1].content, "hundred");
+        let fc = FileContent::load(&path).unwrap();
+        assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
+    }
+
+    #[test]
+    fn stream_multi_op_mixed_swap_delete_insert() {
+        let content = big_content(150);
+        let patch_text = "SWAP 10:\n+ten\nDEL 50..52\nINS.POST 100:\n+after100";
+        let (after, path, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 148);
+        assert_eq!(lines[9], "ten");
+        // InsertAfter(100) lands at post line 100 - 3 (deleted) + 1.
+        assert_eq!(lines[97], "after100");
+        assert_eq!(lines[98], "line 101");
+        assert_eq!(cs.edits_applied, 3);
+        assert_eq!(cs.modified.len(), 1);
+        assert_eq!(cs.modified[0].line, 10);
+        assert_eq!(cs.deleted, vec![50, 51, 52]);
+        assert_eq!(cs.inserted.len(), 1);
+        assert_eq!(cs.inserted[0].line, 98);
+        assert_eq!(cs.inserted[0].content, "after100");
+        let fc = FileContent::load(&path).unwrap();
+        assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
+    }
+
+    #[test]
+    fn stream_multi_op_delete_then_insert_pairs_as_modified() {
+        // The normal path's diff pairs a delete run immediately followed
+        // by an insert run as a rewrite; the stream path must report the
+        // same rows: 2 modified + deleted [12], not deleted [10..12] +
+        // 2 inserted.
+        let content = big_content(150);
+        let patch_text = "DEL 10..12\nINS.PRE 13:\n+new-a\n+new-b";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 149);
+        assert_eq!(lines[9], "new-a");
+        assert_eq!(lines[10], "new-b");
+        assert_eq!(lines[11], "line 13");
+        assert_eq!(cs.edits_applied, 2);
+        assert_eq!(cs.modified.len(), 2);
+        assert_eq!(cs.modified[0].line, 10);
+        assert_eq!(cs.modified[0].content, "new-a");
+        assert_eq!(cs.modified[1].line, 11);
+        assert_eq!(cs.modified[1].content, "new-b");
+        assert!(cs.inserted.is_empty());
+        assert_eq!(cs.deleted, vec![12]);
+    }
+
+    #[test]
+    fn stream_multi_op_insert_after_delete_pairs_as_modified() {
+        let content = big_content(150);
+        let patch_text = "INS.POST 9:\n+new-x\nDEL 10..12";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 148);
+        assert_eq!(lines[9], "new-x");
+        assert_eq!(lines[10], "line 13");
+        assert_eq!(cs.modified.len(), 1);
+        assert_eq!(cs.modified[0].line, 10);
+        assert_eq!(cs.modified[0].content, "new-x");
+        assert!(cs.inserted.is_empty());
+        assert_eq!(cs.deleted, vec![11, 12]);
+    }
+
+    #[test]
+    fn stream_multi_op_out_of_order_patch() {
+        // Ops listed bottom-up still stream, in file order.
+        let content = big_content(150);
+        let patch_text = "SWAP 100:\n+hundred\nSWAP 20:\n+twenty";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines[19], "twenty");
+        assert_eq!(lines[99], "hundred");
+        assert_eq!(cs.modified[0].line, 20);
+        assert_eq!(cs.modified[1].line, 100);
+    }
+
+    #[test]
+    fn stream_multi_op_bof_eof() {
+        let content = big_content(150);
+        let patch_text = "INS.HEAD:\n+first\nSWAP 75:\n+middle\nINS.TAIL:\n+last";
+        let (after, path, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 152);
+        assert_eq!(lines[0], "first");
+        assert_eq!(lines[75], "middle");
+        assert_eq!(lines[151], "last");
+        assert_eq!(cs.edits_applied, 3);
+        assert_eq!(cs.modified.len(), 1);
+        assert_eq!(cs.modified[0].line, 76);
+        assert_eq!(cs.inserted.len(), 2);
+        assert_eq!(cs.inserted[0].line, 1);
+        assert_eq!(cs.inserted[1].line, 152);
+        let fc = FileContent::load(&path).unwrap();
+        assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
+    }
+
+    #[test]
+    fn stream_multi_op_overlap_falls_back() {
+        let content = big_content(150);
+        let (taken, after) = try_stream_on(
+            &content,
+            "SWAP 10..11:\n+a\n+b\nDEL 11..12",
+            false,
+            false,
+            false,
+        );
+        assert!(!taken);
+        assert_eq!(after, content);
+    }
+
+    #[test]
+    fn stream_multi_op_anchor_mismatch_falls_back() {
+        let content = big_content(150);
+        let real = crate::hash::short_hash_value16_indexed("line 100", 100);
+        let wrong = crate::hash::format_short_hash16(real ^ 0x5555);
+        let patch_text = format!("SWAP 20:\n+twenty\nSWAP 100:{wrong}:\n+hundred");
+        let (taken, after) = try_stream_on(&content, &patch_text, false, false, false);
+        assert!(!taken);
+        assert_eq!(after, content);
+    }
+
+    #[test]
+    fn stream_multi_op_insert_inside_range_falls_back() {
+        let content = big_content(150);
+        let (taken, after) = try_stream_on(
+            &content,
+            "SWAP 50..52:\n+a\n+b\n+c\nINS.PRE 51:\n+inside",
+            false,
+            false,
+            false,
+        );
+        assert!(!taken);
+        assert_eq!(after, content);
+    }
+
 }
