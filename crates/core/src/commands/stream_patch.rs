@@ -1687,8 +1687,14 @@ mod tests {
         assert_eq!(lines[107], "");
         let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.rs");
         assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
-        assert_eq!(cs.modified, normal_cs.modified, "stream modified != normal-path modified");
-        assert_eq!(cs.deleted, normal_cs.deleted, "stream deleted != normal-path deleted");
+        assert_eq!(
+            cs.modified, normal_cs.modified,
+            "stream modified != normal-path modified"
+        );
+        assert_eq!(
+            cs.deleted, normal_cs.deleted,
+            "stream deleted != normal-path deleted"
+        );
     }
 
     #[test]
@@ -1734,7 +1740,10 @@ mod tests {
         assert_eq!(cs.deleted, vec![107, 108, 109, 110, 111, 112, 113]);
         let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.rs");
         assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
-        assert_eq!(cs.modified, normal_cs.modified, "stream modified != normal-path modified");
+        assert_eq!(
+            cs.modified, normal_cs.modified,
+            "stream modified != normal-path modified"
+        );
         // The deleted set is the segment model's (span + trailing blank).
         // An LCS diff may instead align the surviving blank with the
         // post-span blank and report the pre-span blank deleted — same
@@ -1800,7 +1809,10 @@ mod tests {
         assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
         let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.rs");
         assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
-        assert_eq!(cs.modified, normal_cs.modified, "stream modified != normal-path modified");
+        assert_eq!(
+            cs.modified, normal_cs.modified,
+            "stream modified != normal-path modified"
+        );
         // The deleted set differs by one line from the LCS diff: the LCS
         // aligns the surviving blank with the post-span blank (old 113)
         // and reports the pre-span blank (old 106) deleted, while the
