@@ -268,8 +268,8 @@ mod tests {
     fn make_fc(content: &str, name: &str) -> (FileContent, Vec<crate::document::LineEntry>) {
         let fc = FileContent {
             path: Path::new(name).to_path_buf(),
-            raw: content.to_string(),
-            normalized: content.to_string(),
+            raw: content.into(),
+            normalized: content.into(),
             bom: String::new(),
             newline: crate::document::NewlineStyle::Lf,
             trailing_newline: content.ends_with('\n'),
@@ -506,8 +506,8 @@ mod tests {
             + "\n";
         let fc = FileContent {
             path: Path::new("probe.txt").to_path_buf(),
-            raw: content.clone(),
-            normalized: content,
+            raw: content.clone().into(),
+            normalized: content.into(),
             bom: String::new(),
             newline: crate::document::NewlineStyle::Lf,
             trailing_newline: true,

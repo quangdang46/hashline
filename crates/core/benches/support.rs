@@ -8,8 +8,8 @@ use hashline::hash;
 pub fn make_fc(content: &str) -> FileContent {
     FileContent {
         path: PathBuf::from("bench.rs"),
-        raw: content.to_string(),
-        normalized: content.to_string(),
+        raw: content.into(),
+        normalized: content.into(),
         bom: String::new(),
         newline: hashline::document::NewlineStyle::Lf,
         trailing_newline: content.ends_with('\n'),
