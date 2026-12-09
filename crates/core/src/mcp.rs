@@ -139,7 +139,7 @@ Tools: read, patch, write, find_block, remove_file, rename_file.
 Use write for new files, patch for existing-file edits. See patch's parameter
 schema for grammar, payload escaping, MCP examples, results and write limits.";
 
-const MCP_PATCH_FORMAT: &str = r#"Textual operations separated by newlines. Headers use 1-based line numbers; copy N:hhhh from read for hash validation at N. A trailing colon introduces payload on following lines.
+const MCP_PATCH_FORMAT: &str = r#"Textual operations separated by newlines. Headers use 1-based line numbers; copy N:hhhh from read for hash validation at N (v1 N:hh anchors are still accepted). A trailing colon introduces payload on following lines.
 
 Operations (headers below are followed by payload on separate lines unless noted):
 - Replace one original line, even when the payload has multiple lines:
