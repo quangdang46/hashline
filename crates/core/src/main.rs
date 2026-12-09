@@ -194,10 +194,15 @@ fn init_tracing() {
 }
 
 fn tracing_filter() -> Result<EnvFilter, tracing_subscriber::filter::ParseError> {
+    // Default to `warn`, not `info`: every invocation writes `info`
+    // events (command started/completed, ...) to ~/.hashline/hashline.log.
+    // For an agent tool invoked hundreds of times a day that is pure
+    // per-invocation disk I/O for logs nobody reads by default.
+    // Explicit HASHLINE_LOG still wins; warnings/errors are still logged.
     match std::env::var("HASHLINE_LOG") {
         Ok(value) if !value.trim().is_empty() => EnvFilter::try_new(value),
-        Ok(_) | Err(std::env::VarError::NotPresent) => EnvFilter::try_new("info"),
-        Err(std::env::VarError::NotUnicode(_)) => EnvFilter::try_new("info"),
+        Ok(_) | Err(std::env::VarError::NotPresent) => EnvFilter::try_new("warn"),
+        Err(std::env::VarError::NotUnicode(_)) => EnvFilter::try_new("warn"),
     }
 }
 
@@ -950,10 +955,10 @@ mod tests {
     }
 
     #[test]
-    fn tracing_filter_defaults_to_info() {
+    fn tracing_filter_defaults_to_warn() {
         let filter = tracing_filter().unwrap();
         let rendered = filter.to_string();
-        assert!(rendered.contains("info"));
+        assert!(rendered.contains("warn"));
     }
 
     // ---- Daemon routing must preserve failures (bd-bx2) --------------------
