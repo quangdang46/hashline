@@ -547,7 +547,7 @@ fn insert_inside_block_span(op: &StreamOp, block_spans: &[(usize, usize)]) -> bo
 /// the snapshot cannot supply (shape-only classification with no
 /// lines) also falls back.
 fn classify_cut<'a>(
-    edit: &Edit,
+    edit: &'a Edit,
     lines: &[&'a str],
     clipboard: &mut CutClipboard<'a>,
 ) -> Option<StreamOp> {
@@ -599,7 +599,7 @@ fn classify_cut<'a>(
 /// `InvalidAnchor` for those).
 fn classify_paste<'a>(
     edit: &Edit,
-    clipboard: &'a CutClipboard<'a>,
+    clipboard: &CutClipboard<'a>,
 ) -> Option<(StreamOp, PutInfo<'a>)> {
     let Edit::Paste {
         cursor, register, ..
