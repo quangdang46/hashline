@@ -507,7 +507,10 @@ mod tests {
                 | Edit::Cut { line_num, .. }
                 | Edit::Paste { line_num, .. } => *line_num,
             };
-            assert_eq!(ln, next, "JSON {json}: expected op line_num {next}, got {ln}");
+            assert_eq!(
+                ln, next,
+                "JSON {json}: expected op line_num {next}, got {ln}"
+            );
             next += 1;
         }
         assert!(jw.is_empty(), "unexpected JSON warnings for {json}: {jw:?}");
