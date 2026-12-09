@@ -21,6 +21,9 @@ memchr = "2"
 memmap2 = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tree-sitter = "0.27"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
 
 [profile.release]
 opt-level = 3

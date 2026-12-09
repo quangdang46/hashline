@@ -21,6 +21,7 @@ pub enum Commands {
     Search(SearchCmd),
     Verify(VerifyCmd),
     Stats(StatsCmd),
+    Outline(OutlineCmd),
     Patch(PatchCmd),
     Write(WriteCmd),
     FindBlock(FindBlockCmd),
@@ -88,6 +89,14 @@ pub struct VerifyCmd {
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
 #[command(about = "Report cheap file facts (line count, bytes, newline style)")]
 pub struct StatsCmd {
+    pub file: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "List definitions with anchors (tree-sitter; Rust, Python)")]
+pub struct OutlineCmd {
     pub file: PathBuf,
     #[arg(long)]
     pub json: bool,
