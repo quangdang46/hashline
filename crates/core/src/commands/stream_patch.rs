@@ -616,6 +616,10 @@ mod tests {
         STREAM_PATCH_TAKEN.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn hh(content: &str, line: usize) -> String {
+        crate::hash::format_short_hash(crate::hash::short_hash_value_indexed(content, line))
+    }
+
     fn big_content(n: usize) -> String {
         (1..=n)
             .map(|i| format!("line {i}"))
@@ -749,7 +753,7 @@ mod tests {
     #[test]
     fn stream_swap_large_file() {
         let content = big_content(150);
-        let h100 = crate::hash::format_short_hash(crate::hash::short_hash_value_indexed("line 100", 100));
+        let h100 = hh("line 100", 100);
         let patch_text = format!("SWAP 100:{h100}:\n+replaced 100");
         let (after, path, _dir, cs) = stream_patch(&content, &patch_text, false, false, false);
         assert!(taken());
@@ -771,15 +775,15 @@ mod tests {
     #[test]
     fn stream_delete_and_insert_large_file() {
         let content = big_content(150);
-        let h10 = crate::hash::format_short_hash(crate::hash::short_hash_value_indexed("line 10", 10));
-        let h12 = crate::hash::format_short_hash(crate::hash::short_hash_value_indexed("line 12", 12));
+        let h10 = hh("line 10", 10);
+        let h12 = hh("line 12", 12);
         let patch_text = format!("DEL 10:{h10}..12:{h12}");
         let (after, _, _dir, cs) = stream_patch(&content, &patch_text, false, false, false);
         assert!(taken());
         assert_eq!(after.lines().count(), 147);
         assert_eq!(cs.deleted, vec![10, 11, 12]);
         assert!(!after.contains("line 10\n"));
-        let h50 = crate::hash::format_short_hash(crate::hash::short_hash_value_indexed("line 50", 50));
+        let h50 = hh("line 50", 50);
         let patch_text = format!("INS.POST 50:{h50}:\n+inserted");
         let (after, _, _dir, cs) = stream_patch(&content, &patch_text, false, false, false);
         assert!(taken());
