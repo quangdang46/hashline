@@ -105,8 +105,15 @@ impl FileContent {
         // the per-char/byte normalize pass and the full EOL histogram scan
         // for the overwhelming majority of files. The `memchr` probe is
         // SIMD-speed, so even CRLF files only pay one extra scan.
+        // One SIMD probe decides both the normalize branch below and
+        // whether `raw` may share `normalized`'s allocation (only when
+        // there is no BOM *and* no `'\r'`: a CRLF file's normalized text
+        // differs from its raw bytes, so sharing there would make the
+        // drift check compare CRLF disk bytes against LF text and report
+        // every CRLF/CR patch as STALE_FILE).
+        let has_cr = memchr(b'\r', body.as_bytes()).is_some();
         let (newline, normalized): (NewlineStyle, Arc<str>) =
-            if memchr(b'\r', body.as_bytes()).is_some() {
+            if has_cr {
                 (
                     NewlineStyle::from_normalize(crate::normalize::detect_line_ending(body)),
                     Arc::from(crate::normalize::normalize_to_lf(body)),
@@ -127,7 +134,7 @@ impl FileContent {
         // load. `Arc::clone` is a refcount bump; the allocation is freed
         // when the last handle drops. CRLF/BOM files still get a separate
         // `raw` (BOM included, original endings) because the bytes differ.
-        let raw: Arc<str> = if bom.is_empty() {
+        let raw: Arc<str> = if bom.is_empty() && !has_cr {
             Arc::clone(&normalized)
         } else {
             Arc::from(text)
