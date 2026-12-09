@@ -6,10 +6,11 @@
 //! all hashline operations, prompts, cancellation, progress — and, when
 //! the client declares the roots capability, the server asks the client
 //! for its workspace roots (`roots/list`) and scopes `resources/list`
-//! to them (see the roots section below).
+//! to them (see the roots section below). Input arrives either
+//! `Content-Length` framed or newline-delimited; both are accepted.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
@@ -1757,7 +1758,131 @@ pub(crate) enum Incoming {
     ParseError(String),
 }
 
-/// Read JSON-RPC lines from `reader`, forwarding requests and parse
+/// Largest `Content-Length` frame the stdio/Unix-socket transports
+/// accept, in bytes — the same 16 MiB the HTTP transport allows
+/// (`HTTP_MAX_BODY_BYTES` in `serve.rs`). A larger frame is refused
+/// with a -32700 parse error and the reader ends: the server never
+/// allocates an unbounded buffer for a corrupt length.
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest header block a `Content-Length` frame may carry, in bytes —
+/// the same 64 KiB the HTTP transport allows (`HTTP_MAX_HEADER_BYTES`
+/// in `serve.rs`). A header block past this is refused the same way.
+const MAX_FRAME_HEADER_BYTES: usize = 64 * 1024;
+
+/// What one read from a JSON-RPC stream produced. The reader must know
+/// whether a malformed frame can be skipped (its boundary is known) or
+/// the stream is desynced (it is not), so the two cases are distinct.
+enum MessageRead {
+    /// A complete message body (JSON text, possibly with whitespace).
+    Message(String),
+    /// A malformed frame whose error must be reported, but the stream
+    /// is still in sync — report and keep reading.
+    SoftError(String),
+    /// A malformed frame the stream cannot be resynced from: report
+    /// once, then end the reader.
+    HardError(String),
+    /// Clean end of stream (EOF, or an I/O error reading).
+    Eof,
+}
+
+/// The `Content-Length` value of a header line, if the line is one:
+/// `Some(Ok(n))` for a valid decimal length, `Some(Err(reason))` for a
+/// malformed one, `None` when the line is not a `Content-Length`
+/// header. Header names are case-insensitive (HTTP convention); the
+/// value must be bare decimal digits — a sign, spaces inside, or
+/// anything else is malformed.
+fn content_length_of(line: &str) -> Option<Result<usize, String>> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let (name, value) = line.split_once(':')?;
+    if !name.eq_ignore_ascii_case("content-length") {
+        return None;
+    }
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(Err(format!("parse error: invalid Content-Length value {value:?}")));
+    }
+    match value.parse::<usize>() {
+        Ok(n) => Some(Ok(n)),
+        Err(_) => Some(Err(format!("parse error: Content-Length value {value:?} is too large"))),
+    }
+}
+
+/// Read one JSON-RPC message from `reader`: either a `Content-Length`
+/// framed message — a `Content-Length: N` header line, further headers
+/// (ignored), a blank line, then exactly N bytes of JSON — or one
+/// newline-delimited JSON line. Both line endings (`\r\n`, `\n`) work
+/// for the headers. Framed bodies may span lines (pretty-printed
+/// JSON), which line-delimited reading could never carry: the length,
+/// not the newline, ends the message.
+///
+/// A bad length, a duplicate length, an oversized header block, or a
+/// length past [`MAX_FRAME_BYTES`] is a hard error: the frame boundary
+/// is unknown (or the frame is refused), so the stream cannot be
+/// resynced and the reader ends after one -32700. A body that is not
+/// valid UTF-8 is a soft error — its N bytes are consumed, so the next
+/// message still starts cleanly. EOF mid-frame ends the reader
+/// silently: the peer is gone, so there is nobody to answer.
+fn next_message<R: BufRead>(reader: &mut R) -> MessageRead {
+    let mut first = String::new();
+    match reader.read_line(&mut first) {
+        Ok(0) => return MessageRead::Eof,
+        Ok(_) => {}
+        Err(_) => return MessageRead::Eof,
+    }
+    let len = match content_length_of(&first) {
+        Some(Ok(n)) => n,
+        Some(Err(msg)) => return MessageRead::HardError(msg),
+        None => return MessageRead::Message(first),
+    };
+    if len > MAX_FRAME_BYTES {
+        return MessageRead::HardError(format!(
+            "parse error: Content-Length {len} exceeds the {MAX_FRAME_BYTES}-byte frame limit"
+        ));
+    }
+    // Header lines until the blank line; anything but a second
+    // Content-Length is ignored.
+    let mut header_bytes = first.len();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return MessageRead::Eof,
+            Ok(_) => {}
+            Err(_) => return MessageRead::Eof,
+        }
+        header_bytes += line.len();
+        if header_bytes > MAX_FRAME_HEADER_BYTES {
+            return MessageRead::HardError(
+                "parse error: framed message headers exceed the 65536-byte limit".to_string(),
+            );
+        }
+        if line.trim().is_empty() {
+            break;
+        }
+        if content_length_of(&line).is_some() {
+            return MessageRead::HardError(
+                "parse error: duplicate Content-Length header".to_string(),
+            );
+        }
+    }
+    let mut body = Vec::new();
+    if reader.by_ref().take(len as u64).read_to_end(&mut body).is_err() {
+        return MessageRead::Eof;
+    }
+    if body.len() < len {
+        return MessageRead::Eof; // Truncated body: the stream ended.
+    }
+    match String::from_utf8(body) {
+        Ok(text) => MessageRead::Message(text),
+        Err(_) => MessageRead::SoftError(
+            "parse error: framed message is not valid UTF-8".to_string(),
+        ),
+    }
+}
+
+/// Read JSON-RPC messages from `reader` — `Content-Length` framed or
+/// newline-delimited (see `next_message`) — forwarding requests and parse
 /// errors to `tx`. Runs on its own thread so `notifications/cancelled`
 /// is consumed — and recorded in the cancellation registry — while
 /// another thread is busy executing a long request. All other
@@ -1776,15 +1901,24 @@ pub(crate) fn read_requests<R: BufRead>(
     tx: mpsc::Sender<Incoming>,
     roots: Option<RootsReader>,
 ) {
-    let mut line = String::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Ok(_) => {}
-            Err(_) => break,
-        }
-        let trimmed = line.trim();
+        let message = match next_message(reader) {
+            MessageRead::Message(text) => text,
+            MessageRead::SoftError(msg) => {
+                if tx.send(Incoming::ParseError(msg)).is_err() {
+                    break;
+                }
+                continue;
+            }
+            MessageRead::HardError(msg) => {
+                // One -32700 for the bad frame; the stream cannot be
+                // resynced, so the reader ends here.
+                let _ = tx.send(Incoming::ParseError(msg));
+                break;
+            }
+            MessageRead::Eof => break,
+        };
+        let trimmed = message.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -3400,6 +3534,214 @@ mod tests {
         }
         assert!(req_rx.try_recv().is_err());
         assert!(resp_rx.try_recv().is_err());
+    }
+
+    /// Drive `read_requests` over `input` and collect what arrived:
+    /// (requests in order, parse-error messages, routed client
+    /// responses, roots-stale flag).
+    fn drive_read_requests(
+        input: &[u8],
+    ) -> (Vec<JsonRpcRequest>, Vec<String>, Vec<ClientResponse>, bool) {
+        use std::io::Cursor;
+        let (resp_tx, resp_rx) = mpsc::channel::<ClientResponse>();
+        let stale = Arc::new(AtomicBool::new(false));
+        let (req_tx, req_rx) = mpsc::channel::<Incoming>();
+        let mut reader = Cursor::new(input);
+        read_requests(
+            &mut reader,
+            req_tx,
+            Some(RootsReader {
+                response_tx: resp_tx,
+                stale: Arc::clone(&stale),
+            }),
+        );
+        let mut requests = Vec::new();
+        let mut errors = Vec::new();
+        while let Ok(incoming) = req_rx.try_recv() {
+            match incoming {
+                Incoming::Request(req) => requests.push(req),
+                Incoming::ParseError(msg) => errors.push(msg),
+            }
+        }
+        let mut responses = Vec::new();
+        while let Ok(resp) = resp_rx.try_recv() {
+            responses.push(resp);
+        }
+        (requests, errors, responses, stale.load(Ordering::SeqCst))
+    }
+
+    /// One `ping` request, framed the way a real MCP client sends it.
+    fn framed_ping(id: u64) -> Vec<u8> {
+        let json = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}");
+        format!("Content-Length: {}\r\n\r\n{json}", json.len()).into_bytes()
+    }
+
+    #[test]
+    fn framed_request_is_read() {
+        let (requests, errors, responses, stale) = drive_read_requests(&framed_ping(1));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(responses.is_empty());
+        assert!(!stale);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "ping");
+        assert_eq!(requests[0].id, Some(json!(1)));
+    }
+
+    #[test]
+    fn framed_message_accepts_lf_endings_and_extra_headers() {
+        let json = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+        let input = format!(
+            "Content-Length: {}\nContent-Type: application/json\n\n{json}",
+            json.len()
+        );
+        let (requests, errors, _, _) = drive_read_requests(input.as_bytes());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, Some(json!(2)));
+    }
+
+    #[test]
+    fn framed_body_may_span_lines() {
+        // Pretty-printed JSON: the length, not the newline, ends the
+        // message — line-delimited reading could never carry this.
+        let json = "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 3,\n  \"method\": \"ping\"\n}";
+        let input = format!("Content-Length: {}\r\n\r\n{json}", json.len());
+        let (requests, errors, _, _) = drive_read_requests(input.as_bytes());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, Some(json!(3)));
+    }
+
+    #[test]
+    fn framed_notification_and_response_are_routed() {
+        let changed = r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#;
+        let resp = r#"{"jsonrpc":"2.0","id":"hashline-roots-1","result":{"roots":[]}}"#;
+        let mut input = format!("Content-Length: {}\r\n\r\n{changed}", changed.len()).into_bytes();
+        input.extend_from_slice(
+            format!("Content-Length: {}\r\n\r\n{resp}", resp.len()).as_bytes(),
+        );
+        let (requests, errors, responses, stale) = drive_read_requests(&input);
+        assert!(requests.is_empty());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(stale);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].id, json!("hashline-roots-1"));
+    }
+
+    #[test]
+    fn line_delimited_and_framed_messages_mix_in_order() {
+        let mut input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".to_vec();
+        input.extend_from_slice(&framed_ping(2));
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n");
+        let (requests, errors, _, _) = drive_read_requests(&input);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].id, Some(json!(1)));
+        assert_eq!(requests[1].id, Some(json!(2)));
+        assert_eq!(requests[2].id, Some(json!(3)));
+    }
+
+    #[test]
+    fn bad_content_length_reports_once_and_ends_reader() {
+        // The length is unparseable, so the frame boundary is unknown:
+        // one -32700, then the reader ends — the body must NOT execute
+        // as a standalone message.
+        let input =
+            b"Content-Length: abc\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}";
+        let (requests, errors, _, _) = drive_read_requests(input);
+        assert!(requests.is_empty(), "body must not execute");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("Content-Length"), "{}", errors[0]);
+    }
+
+    #[test]
+    fn duplicate_content_length_reports_once_and_ends_reader() {
+        let input =
+            b"Content-Length: 40\r\nContent-Length: 40\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+        let (requests, errors, _, _) = drive_read_requests(input);
+        assert!(requests.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("duplicate"), "{}", errors[0]);
+    }
+
+    #[test]
+    fn oversized_content_length_reports_once_and_ends_reader() {
+        let input = b"Content-Length: 16777217\r\n\r\n{}";
+        let (requests, errors, _, _) = drive_read_requests(input);
+        assert!(requests.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("16777217"), "{}", errors[0]);
+    }
+
+    #[test]
+    fn oversized_header_block_reports_once_and_ends_reader() {
+        // One 70 KiB padding header: past the 64 KiB header cap.
+        let mut input = b"Content-Length: 40\r\n".to_vec();
+        input.extend_from_slice(b"X-Pad: ");
+        input.extend_from_slice(&vec![b'a'; 70_000]);
+        input.extend_from_slice(b"\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
+        let (requests, errors, _, _) = drive_read_requests(&input);
+        assert!(requests.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("headers"), "{}", errors[0]);
+    }
+
+    #[test]
+    fn eof_mid_body_ends_reader_silently() {
+        let input = b"Content-Length: 100\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,";
+        let (requests, errors, _, _) = drive_read_requests(input);
+        assert!(requests.is_empty());
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn framed_body_bad_json_is_soft_error_and_stream_continues() {
+        let mut input = b"Content-Length: 7\r\n\r\nnotjson".to_vec();
+        input.extend_from_slice(&framed_ping(5));
+        let (requests, errors, _, _) = drive_read_requests(&input);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, Some(json!(5)));
+    }
+
+    #[test]
+    fn framed_body_invalid_utf8_is_soft_error_and_stream_continues() {
+        let mut input = b"Content-Length: 2\r\n\r\n".to_vec();
+        input.extend_from_slice(&[0xff, 0xfe]);
+        input.extend_from_slice(&framed_ping(6));
+        let (requests, errors, _, _) = drive_read_requests(&input);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, Some(json!(6)));
+    }
+
+    #[test]
+    fn content_length_name_is_case_insensitive() {
+        let json = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+        let input = format!("content-length: {}\r\n\r\n{json}", json.len());
+        let (requests, errors, _, _) = drive_read_requests(input.as_bytes());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, Some(json!(7)));
+    }
+
+    #[test]
+    fn empty_framed_body_is_skipped_like_an_empty_line() {
+        let mut input = b"Content-Length: 0\r\n\r\n".to_vec();
+        input.extend_from_slice(&framed_ping(8));
+        let (requests, errors, _, _) = drive_read_requests(&input);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, Some(json!(8)));
+    }
+
+    #[test]
+    fn line_delimited_messages_still_work() {
+        let input =
+            b"\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\nnot json\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
+        let (requests, errors, _, _) = drive_read_requests(input);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(errors.len(), 1);
     }
 
     #[test]
