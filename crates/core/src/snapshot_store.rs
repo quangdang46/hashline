@@ -588,7 +588,7 @@ impl FileSnapshotStore {
     /// All snapshots in the store, newest first. Corrupt files are skipped.
     pub fn list_all(&self) -> Vec<Snapshot> {
         let mut out = self.scan_dir("");
-        out.sort_by(|a, b| b.recorded_at.cmp(&a.recorded_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.recorded_at));
         out
     }
 
@@ -649,7 +649,7 @@ impl FileSnapshotStore {
         );
         // 1. Per-path version cap: keep the newest versions.
         let mut versions = self.scan_dir(&keep_digest);
-        versions.sort_by(|a, b| b.recorded_at.cmp(&a.recorded_at));
+        versions.sort_by_key(|a| std::cmp::Reverse(a.recorded_at));
         for stale in versions.iter().skip(self.max_versions_per_path) {
             self.delete_snapshot(&stale.path, &stale.hash);
         }
@@ -667,7 +667,7 @@ impl FileSnapshotStore {
                 break;
             }
             let mut paths: Vec<(String, u64)> = newest_by_path.into_iter().collect();
-            paths.sort_by(|a, b| a.1.cmp(&b.1));
+            paths.sort_by_key(|a| a.1);
             let Some((oldest_path, _)) = paths.into_iter().find(|(p, _)| *p != keep_key) else {
                 break;
             };
@@ -684,7 +684,7 @@ impl FileSnapshotStore {
         // the cap, never evicting the only version of the just-recorded path.
         while self.dir_bytes() > self.max_total_bytes {
             let mut remaining = self.list_all();
-            remaining.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at));
+            remaining.sort_by_key(|a| a.recorded_at);
             let Some(oldest) = remaining.first().cloned() else {
                 break;
             };
@@ -743,7 +743,7 @@ impl SnapshotStore for FileSnapshotStore {
         let mut versions = self.scan_dir(&digest);
         // The digest is over the canonical key, so every file with this
         // prefix belongs to this path; sort newest first.
-        versions.sort_by(|a, b| b.recorded_at.cmp(&a.recorded_at));
+        versions.sort_by_key(|a| std::cmp::Reverse(a.recorded_at));
         versions
     }
 
