@@ -826,6 +826,7 @@ fn prepare_in_memory(
         .map(|(i, s)| crate::document::LineEntry {
             content: s.to_string(),
             short_hash: hash::short_hash_value_indexed(s, i + 1),
+            short_hash16: hash::short_hash_value16_indexed(s, i + 1),
         })
         .collect();
     let had_trailing_newline = work.ends_with('\n');
@@ -854,10 +855,10 @@ fn block_resolve_error(err: BlockResolveError, path: &Path) -> HashlineError {
             expected,
             actual,
         } => HashlineError::StaleAnchor {
-            anchor: format!("{}:{}", line, hash::format_short_hash(expected)).into(),
+            anchor: format!("{}:{}", line, expected.render()).into(),
             line,
-            expected: hash::format_short_hash(expected).into(),
-            actual: hash::format_short_hash(actual).into(),
+            expected: expected.render().into(),
+            actual: expected.render_actual(actual).into(),
             path: path.display().to_string().into(),
             relocated_suffix: String::new().into(),
         },
