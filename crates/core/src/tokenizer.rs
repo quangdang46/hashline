@@ -1604,8 +1604,20 @@ mod tests {
         // `SWAP 5:abc` used to truncate the hash to `ab`.
         let t = classify_line("SWAP 5:abc", 1);
         assert!(!matches!(t, Token::OpBlock { .. }), "got {t:?}");
-        let t = classify_line("SWAP 5:abcd:", 1);
+        // 5 hex digits are still overlong — neither v1 (2) nor v2 (4).
+        let t = classify_line("SWAP 5:abcde:", 1);
         assert!(!matches!(t, Token::OpBlock { .. }), "got {t:?}");
+    }
+
+    #[test]
+    fn four_hex_hash_parses_as_v2() {
+        // `SWAP 5:abcd:` is a valid v2 (16-bit) anchor now.
+        match classify_op("SWAP 5:abcd:") {
+            BlockTarget::Replace(_, hash) => {
+                assert_eq!(hash, Some(AnchorHash::v2(0xabcd)));
+            }
+            other => panic!("expected Replace, got {other:?}"),
+        }
     }
 
     #[test]
