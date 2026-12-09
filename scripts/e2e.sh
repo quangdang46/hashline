@@ -520,6 +520,28 @@ x
 tail"
 }
 
+case_json_patch_structured() {
+    # Structured JSON input lowers to the same edits as the text DSL.
+    mk f.txt "alpha
+beta
+gamma"
+    local a2; a2=$(anchor f.txt 2)
+    local h2; h2=${a2#*:}
+    OUT=$(printf '%s' "{\"operations\": [{\"op\": \"swap\", \"line\": 2, \"hash\": \"$h2\", \"lines\": [\"BETA\"]}, {\"op\": \"insert\", \"at\": \"eof\", \"lines\": [\"delta\"]}]}" | "$HASHLINE" patch "$WORK/f.txt" --input-format json - 2>&1)
+    assert_exit "JSON patch exits 0" 0 $?
+    assert_file "JSON patch content" "$WORK/f.txt" "alpha
+BETA
+gamma
+delta"
+    # A bad hash in JSON is a hard rejection, file untouched.
+    mk f.txt "alpha
+beta"
+    OUT=$(printf '%s' "{\"operations\": [{\"op\": \"delete\", \"line\": 1, \"hash\": \"xyz\"}]}" | "$HASHLINE" patch "$WORK/f.txt" --input-format json - 2>&1)
+    assert_exit "JSON patch bad hash exits 1" 1 $?
+    assert_file "JSON patch bad hash untouched" "$WORK/f.txt" "alpha
+beta"
+}
+
 case_ins_repeated_same_anchor_stacks() {
     mk f.txt "a"
     local a; a=$(anchor f.txt 1)
@@ -1179,6 +1201,7 @@ t "ins: INS shorthand validated"         case_ins_shorthand_ins
 t "ins: validated vs original snapshot"  case_ins_validated_against_original_snapshot
 t "ins: stale after earlier shift"       case_ins_stale_after_earlier_shift
 t "ins: HEAD/TAIL"                       case_ins_head_tail
+t "patch: structured JSON"                 case_json_patch_structured
 t "ins: repeated anchor stacks"          case_ins_repeated_same_anchor_stacks
 t "ins: beyond visible lines"            case_ins_beyond_visible_lines
 t "ins: symbol-only line hash"           case_ins_symbol_only_line_hash

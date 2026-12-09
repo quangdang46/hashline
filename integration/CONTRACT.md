@@ -61,6 +61,35 @@ HASHLINE_RETURN_ANCHORS=1 hashline patch <file> '<patch>'  # same via env (MCP: 
 
 Body rows are `+TEXT`; `+` alone = blank; `++`→`+`, `+-`→`-` escapes.
 
+### Structured JSON patch (`--input-format json`; MCP `operations`)
+Same operations as the text DSL, as a JSON document — no `+`-prefix
+escaping, schema-validated per operation (a bad field rejects the patch
+and names the 1-based operation index):
+```bash
+hashline patch <file> --input-format json - <<'JSON'
+{"operations": [
+  {"op": "swap", "line": 5, "hash": "abcd", "lines": ["new line"]},
+  {"op": "delete", "line": 10, "hash": "1234"},
+  {"op": "insert", "at": "after", "line": 3, "hash": "5678", "lines": ["x"]},
+  {"op": "insert", "at": "bof", "lines": ["header"]}
+]}
+JSON
+```
+Ops: `swap` {line, hash?, lines}, `swap_range` {from, to, hash?,
+`end_hash`?, lines}, `delete` {line, hash?}, `delete_range` {from, to,
+hash?, `end_hash`?}, `insert` {at: before|after|bof|eof, line?, hash?,
+lines}, `replace_block` {line, hash?, lines}, `delete_block` {line,
+hash?}, `insert_block_after` / `insert_block_before` {line, hash?,
+lines}. `hash`/`end_hash` are 2-hex (v1) or 4-hex (v2) anchors; an op
+without `hash` anchors by bare line number and warns like the DSL
+(`--strict` rejects it). `swap` with `lines: []` deletes the line; an
+empty `insert` payload is ignored. CUT/PUT register moves are text-DSL
+only. MCP: pass `operations` (the array) instead of `patch`; exactly one
+of the two is required. MCP `request_id` (client-chosen, e.g. a UUID)
+makes a retry safe: repeating the same `request_id` with the same
+arguments returns the first result without re-applying; reusing it with
+different arguments is an error.
+
 ### Exit codes (VERIFIED empirically against release binary >= 0.9.12)
 ### Default (compact) output — since 0.9.12 (BREAKING)
 Success:

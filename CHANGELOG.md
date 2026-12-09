@@ -14,6 +14,9 @@ Format: grouped by release tag (newest first). `Thanks` credits non-maintainer c
 
 ## [Unreleased]
 
+### Added
+- **Structured JSON patch** — `hashline patch --input-format json` accepts a `{"operations": [...]}` document (swap / swap_range / delete / delete_range / insert / replace_block / delete_block / insert_block_after / insert_block_before) with 2- or 4-hex anchor hashes. It lowers to the same edits as the text DSL, so the applier, streaming fast-path, strict mode, and output are identical — only the front-end differs. The MCP `patch` tool takes the same operations array via an `operations` parameter (exactly one of `patch` / `operations`), and a new optional `request_id` parameter makes retries idempotent: repeating the same request_id with the same arguments returns the first result without re-applying, reusing it with different arguments is an error.
+
 ### Performance
 - **`FileContent` no longer copies the file twice on load** — `raw` and `normalized` are `Arc<str>` now, and for a plain LF file with no BOM (the common case) they share one allocation instead of two full-file memcpys. CRLF/BOM files still get separate allocations. The drift check before a patch write now streams the on-disk bytes in 64 KiB chunks instead of `fs::read`-ing a second full-file buffer (twice under `--safe`), with the same byte-exact fail-loud guarantee and an early exit on the first differing chunk.
 

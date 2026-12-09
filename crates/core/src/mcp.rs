@@ -3,8 +3,10 @@
 //! Runs over stdio and exposes hashline operations as MCP tools.
 //! Supports: initialize, tools/list, tools/call for all hashline operations.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -165,7 +167,9 @@ Insert: {"name":"patch","arguments":{"file":"a.txt","patch":"INS.POST 2:ab:\n+ad
 Delete: {"name":"patch","arguments":{"file":"a.txt","patch":"DEL 2:ab..4"}}
 Multiple operations: {"name":"patch","arguments":{"file":"a.txt","patch":"SWAP 2:ab:\n+replacement\nDEL 5:cd\nINS.TAIL:\n+last","return_updated_anchors":true}}
 
-All targets in a batch refer to the same pre-edit file, not intermediate output. Keep operations independent and non-overlapping. Unknown/malformed operation keywords can reject the whole patch; other parser warnings may accompany a successful edit. Parsing/application failures do not write the file; this is not a crash-safe or concurrent-write guarantee. On failure, inspect the error, read again for stale/invalid anchors, and rebuild rather than guessing or removing hashes. Success returns OK path#hash edits=N changed=N and rows (~N:hhhh|content modified, +N:hhhh|content inserted, -N deleted), plus parser warnings when present; full fresh anchors require return_updated_anchors (or server environment opt-in via HASHLINE_RETURN_ANCHORS). Writes are direct, not crash-safe transactions, and do not lock out concurrent writers."#;
+All targets in a batch refer to the same pre-edit file, not intermediate output. Keep operations independent and non-overlapping. Unknown/malformed operation keywords can reject the whole patch; other parser warnings may accompany a successful edit. Parsing/application failures do not write the file; this is not a crash-safe or concurrent-write guarantee. On failure, inspect the error, read again for stale/invalid anchors, and rebuild rather than guessing or removing hashes. Success returns OK path#hash edits=N changed=N and rows (~N:hhhh|content modified, +N:hhhh|content inserted, -N deleted), plus parser warnings when present; full fresh anchors require return_updated_anchors (or server environment opt-in via HASHLINE_RETURN_ANCHORS). Writes are direct, not crash-safe transactions, and do not lock out concurrent writers.
+
+Structured alternative: pass `operations` (an array of operation objects) instead of `patch` — same ops, no `+`-prefix escaping, schema-validated per operation. Pass `request_id` (a client-chosen unique string, e.g. a UUID) to make a retry safe: repeating the same request_id with the same arguments returns the first result without re-applying; reusing it with different arguments is an error."#;
 
 // ---------------------------------------------------------------------------
 // MCP protocol types
@@ -205,18 +209,20 @@ fn tool_list() -> ToolList {
             },
             ToolDefinition {
                 name: "patch".into(),
-                description: "Edit an existing file using a textual patch and anchors from read. Supports replacement, insertion, deletion and block operations; see the patch parameter for grammar and MCP examples.".into(),
+                description: "Edit an existing file using a textual patch (or a structured `operations` array) and anchors from read. Supports replacement, insertion, deletion and block operations; see the patch parameter for grammar and MCP examples. Exactly one of `patch` / `operations` is required.".into(),
                 input_schema: Some(serde_json::json!({
                     "type": "object",
                     "properties": {
                         "file": {"type": "string", "description": "Existing UTF-8 text file to patch; use anchors from the latest read of this file"},
                         "patch": {"type": "string", "description": MCP_PATCH_FORMAT},
+                        "operations": {"type": "array", "description": "Structured alternative to `patch`: an array of operation objects, each {op, line/from/to, hash/end_hash, at, lines}. Ops: swap {line, hash?, lines}, swap_range {from, to, hash?, end_hash?, lines}, delete {line, hash?}, delete_range {from, to, hash?, end_hash?}, insert {at: before|after|bof|eof, line?, hash?, lines}, replace_block {line, hash?, lines}, delete_block {line, hash?}, insert_block_after/insert_block_before {line, hash?, lines}. hash/end_hash are 2-hex (v1) or 4-hex (v2) anchors; an op without hash anchors by bare line number (rejected under strict). swap with lines: [] deletes the line. Exactly one of `patch` / `operations` must be present."},
+                        "request_id": {"type": "string", "description": "Optional client-chosen idempotency key for this patch. Repeating the same request_id with the same arguments returns the first result without re-applying; reusing it with different arguments is an error. Use a fresh id for each new patch (e.g. a UUID)."},
                         "dry_run": {"type": "boolean", "description": "Default false. Validate/apply in memory without writing. Returns a bounded unified-diff-style change list (same @@/+/− rows as `patch --dry-run`), never the whole file. Parser and apply-time warnings, when present, appear before the diff. Not a diff of context; no fresh anchor listing, even if return_updated_anchors is true."},
                         "return_updated_anchors": {"type": "boolean", "description": "Default false. After a successful non-dry-run write, append the complete [path#HASH] and N:hhhh|content listing for follow-up edits. Otherwise only changed rows are returned, unless the server enables HASHLINE_RETURN_ANCHORS."},
                         "strict": {"type": "boolean", "description": "Default false. Reject patches that anchor existing lines by bare line number (N) with no content hash; use N:hhhh anchors from read instead. Also enabled server-wide by HASHLINE_STRICT=1."},
                         "json": {"type": "boolean", "description": "Return the result as a JSON object (success, file, hash, edits_applied, changed, warnings, updated_anchors when requested) instead of compact text; default false. structuredContent carries the same object either way."}
                     },
-                    "required": ["file", "patch"]
+                    "required": ["file"]
                 })),
             },
             ToolDefinition {
@@ -282,6 +288,7 @@ fn tool_list() -> ToolList {
 /// `structuredContent` entirely — used by compact `read`, where materializing
 /// the per-line JSON payload cost ~1GB of peak RSS on large files for data
 /// the caller never asked for.
+#[derive(Clone)]
 struct ToolOutput {
     text: String,
     structured: Option<Value>,
@@ -562,7 +569,8 @@ fn updated_anchors_json(changeset: &crate::types::ChangeSet) -> Value {
 
 fn handle_patch(
     file: &str,
-    patch_str: &str,
+    patch_str: Option<&str>,
+    operations: Option<&Value>,
     dry_run: bool,
     return_updated_anchors: bool,
     json: bool,
@@ -573,7 +581,16 @@ fn handle_patch(
         Ok(fc) => fc,
         Err(e) => return err_output(&e),
     };
-    let (edits, warnings, file_op, aborted) = parse_patch(patch_str);
+    // Exactly one of `patch` / `operations` — enforced by `call_tool`
+    // before this is reached; the match arms below are exhaustive.
+    let (edits, warnings, file_op, aborted) = match (patch_str, operations) {
+        (Some(s), None) => parse_patch(s),
+        (None, Some(ops)) => match crate::commands::json_patch::parse_json_operations(ops) {
+            Ok((edits, warnings)) => (edits, warnings, None, false),
+            Err(e) => return err_output(&e),
+        },
+        _ => unreachable!("call_tool enforces exactly one of patch/operations"),
+    };
 
     // File-level ops (REM/MV) parse successfully but have no effect here —
     // reporting OK would claim an edit that never happened. The dedicated
@@ -908,17 +925,132 @@ fn opt_bool(args: &Value, key: &str) -> bool {
     args.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn call_tool(name: &str, args: &Value) -> Result<Value, JsonRpcError> {
-    let output = match name {
-        "read" | "hashline_read" => handle_read(require_str(args, "file")?, opt_bool(args, "json")),
-        "patch" | "hashline_patch" => handle_patch(
-            require_str(args, "file")?,
-            require_str(args, "patch")?,
+/// Idempotency for MCP `patch` (refs #133): a retry of a timed-out call
+/// must not apply the same edit twice. Keyed by a client-chosen
+/// `request_id`; the fingerprint is the full argument set minus the
+/// request_id itself. Only successful applies are cached — a failed call
+/// wrote nothing, so retrying it must re-attempt. In-memory only, per
+/// server process (a stdio session): a restart starts a fresh cache, and
+/// reusing a request_id with *different* arguments is a hard error rather
+/// than a silent replay. Capped at 128 entries (oldest evicted first).
+struct IdempotencyCache {
+    entries: HashMap<String, (String, ToolOutput)>,
+    order: VecDeque<String>,
+}
+
+impl IdempotencyCache {
+    const MAX_ENTRIES: usize = 128;
+
+    fn lookup(
+        &self,
+        request_id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<ToolOutput>, HashlineError> {
+        match self.entries.get(request_id) {
+            None => Ok(None),
+            Some((stored, output)) if stored == fingerprint => Ok(Some(output.clone())),
+            Some(_) => Err(HashlineError::PatchRejected {
+                reason: format!(
+                    "request_id '{request_id}' was already used with different arguments; use a new request_id for a new patch"
+                )
+                .into_boxed_str(),
+            }),
+        }
+    }
+
+    fn store(&mut self, request_id: &str, fingerprint: String, output: ToolOutput) {
+        if self.entries.len() >= Self::MAX_ENTRIES && !self.entries.contains_key(request_id) {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        if !self.entries.contains_key(request_id) {
+            self.order.push_back(request_id.to_string());
+        }
+        self.entries
+            .insert(request_id.to_string(), (fingerprint, output));
+    }
+}
+
+static IDEMPOTENT_PATCHES: LazyLock<Mutex<IdempotencyCache>> = LazyLock::new(|| {
+    Mutex::new(IdempotencyCache {
+        entries: HashMap::new(),
+        order: VecDeque::new(),
+    })
+});
+
+/// `patch` tool entry point with the `patch` / `operations` mutual
+/// exclusion and the `request_id` idempotency wrapper around
+/// [`handle_patch`].
+fn call_patch_with_idempotency(args: &Value) -> Result<ToolOutput, JsonRpcError> {
+    let patch_arg = args.get("patch").and_then(Value::as_str);
+    let ops_arg = args.get("operations");
+    let request_id = args.get("request_id").and_then(Value::as_str);
+    match (patch_arg, ops_arg) {
+        (Some(_), Some(_)) => {
+            return Err(JsonRpcError {
+                code: -32602,
+                message: "pass exactly one of 'patch' or 'operations'".to_string(),
+                data: None,
+            });
+        }
+        (None, None) => {
+            return Err(JsonRpcError {
+                code: -32602,
+                message: "missing 'patch' or 'operations' parameter".to_string(),
+                data: None,
+            });
+        }
+        _ => {}
+    }
+    let file = require_str(args, "file")?;
+    let run = || {
+        handle_patch(
+            file,
+            patch_arg,
+            ops_arg,
             opt_bool(args, "dry_run"),
             opt_bool(args, "return_updated_anchors"),
             opt_bool(args, "json"),
             opt_bool(args, "strict"),
-        ),
+        )
+    };
+    let Some(rid) = request_id else {
+        return Ok(run());
+    };
+    // Fingerprint: the full argument set minus request_id, so a retry
+    // with any changed argument is a different patch, not a replay.
+    let mut fingerprinted = args.clone();
+    if let Some(obj) = fingerprinted.as_object_mut() {
+        obj.remove("request_id");
+    }
+    let fingerprint = serde_json::to_string(&fingerprinted).unwrap_or_default();
+    {
+        let cache = IDEMPOTENT_PATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        match cache.lookup(rid, &fingerprint) {
+            Ok(Some(cached)) => return Ok(cached),
+            Ok(None) => {}
+            Err(e) => return Ok(err_output(&e)),
+        }
+    }
+    let output = run();
+    let is_success = output
+        .structured
+        .as_ref()
+        .and_then(|s| s.get("success"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if is_success {
+        let mut cache = IDEMPOTENT_PATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        cache.store(rid, fingerprint, output.clone());
+    }
+    Ok(output)
+}
+
+fn call_tool(name: &str, args: &Value) -> Result<Value, JsonRpcError> {
+    let output = match name {
+        "read" | "hashline_read" => handle_read(require_str(args, "file")?, opt_bool(args, "json")),
+        "patch" | "hashline_patch" => call_patch_with_idempotency(args)?,
         "write" | "hashline_write" => handle_write(
             require_str(args, "file")?,
             require_str(args, "content")?,
@@ -1250,8 +1382,8 @@ mod tests {
             ),
             (
                 "patch",
-                json!({"file": "string", "patch": "string", "dry_run": "boolean", "return_updated_anchors": "boolean", "json": "boolean", "strict": "boolean"}),
-                json!(["file", "patch"]),
+                json!({"file": "string", "patch": "string", "operations": "array", "request_id": "string", "dry_run": "boolean", "return_updated_anchors": "boolean", "json": "boolean", "strict": "boolean"}),
+                json!(["file"]),
             ),
             (
                 "write",
@@ -1480,19 +1612,130 @@ mod tests {
     }
 
     #[test]
+    fn patch_structured_operations_apply_through_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let file = path.to_str().unwrap();
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let read: Value = serde_json::from_str(&handle_read(file, true).text).unwrap();
+        let h2 = read["lines"][1]["hash"].as_str().unwrap().to_string();
+        let result = call_tool(
+            "patch",
+            &json!({"file": file, "operations": [
+                {"op": "swap", "line": 2, "hash": h2, "lines": ["TWO"]},
+                {"op": "insert", "at": "eof", "lines": ["four"]},
+            ]}),
+        )
+        .unwrap();
+        assert!(result.get("isError").is_none(), "{result}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "one\nTWO\nthree\nfour\n"
+        );
+    }
+
+    #[test]
+    fn patch_operations_and_patch_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let file = path.to_str().unwrap();
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let err = call_tool(
+            "patch",
+            &json!({"file": file, "patch": "DEL 1", "operations": [{"op": "delete", "line": 1}]}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("exactly one"), "{err:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn patch_neither_patch_nor_operations_is_invalid_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let file = path.to_str().unwrap();
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let err = call_tool("patch", &json!({"file": file})).unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("missing"), "{err:?}");
+    }
+
+    #[test]
+    fn patch_request_id_dedupes_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let file = path.to_str().unwrap();
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let read: Value = serde_json::from_str(&handle_read(file, true).text).unwrap();
+        let h2 = read["lines"][1]["hash"].as_str().unwrap().to_string();
+        // Unique per test run: the idempotency cache is process-global.
+        let rid = format!("dedup-test-{}", dir.path().display());
+        let args = json!({"file": file, "operations": [
+            {"op": "swap", "line": 2, "hash": h2, "lines": ["TWO"]},
+        ], "request_id": rid});
+        let first = call_tool("patch", &args).unwrap();
+        assert!(first.get("isError").is_none(), "{first}");
+        let second = call_tool("patch", &args).unwrap();
+        assert!(second.get("isError").is_none(), "{second}");
+        assert_eq!(
+            first, second,
+            "retry must return the cached result verbatim"
+        );
+        // Applied exactly once: the swap landed, the file was not
+        // re-patched (a second apply would have failed stale-anchor).
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\nTWO\nthree\n");
+    }
+
+    #[test]
+    fn patch_request_id_reuse_with_different_args_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let file = path.to_str().unwrap();
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let read: Value = serde_json::from_str(&handle_read(file, true).text).unwrap();
+        let h2 = read["lines"][1]["hash"].as_str().unwrap().to_string();
+        let rid = format!("reuse-test-{}", dir.path().display());
+        let first = call_tool(
+            "patch",
+            &json!({"file": file, "operations": [
+                {"op": "swap", "line": 2, "hash": h2, "lines": ["TWO"]},
+            ], "request_id": rid}),
+        )
+        .unwrap();
+        assert!(first.get("isError").is_none(), "{first}");
+        let second = call_tool(
+            "patch",
+            &json!({"file": file, "operations": [
+                {"op": "delete", "line": 3},
+            ], "request_id": rid}),
+        )
+        .unwrap();
+        assert_eq!(second.get("isError"), Some(&json!(true)), "{second}");
+        assert!(
+            second["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("already used with different arguments"),
+            "{second}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\nTWO\nthree\n");
+    }
+
+    #[test]
     fn patch_preview_and_anchor_opt_in_match_descriptions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
         std::fs::write(&path, "old\n").unwrap();
         let file = path.to_str().unwrap();
         let patch = "INS.TAIL:\n+new";
-        let preview = handle_patch(file, patch, true, true, false, false);
+        let preview = handle_patch(file, Some(patch), None, true, true, false, false);
         // Bounded unified-diff output, not the whole proposed file.
         assert_eq!(preview.text, "@@ -- ++ @@\n+new\n", "{}", preview.text);
         assert_eq!(preview.structured.as_ref().unwrap()["dry_run"], json!(true));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
 
-        let result = handle_patch(file, patch, false, false, false, false);
+        let result = handle_patch(file, Some(patch), None, false, false, false, false);
         assert!(result.text.starts_with("OK "), "{}", result.text);
         if !crate::commands::patch::emit_anchors_from_env() {
             assert!(
@@ -1501,7 +1744,15 @@ mod tests {
                 result.text
             );
         }
-        let result = handle_patch(file, "INS.HEAD:\n+first", false, true, false, false);
+        let result = handle_patch(
+            file,
+            Some("INS.HEAD:\n+first"),
+            None,
+            false,
+            true,
+            false,
+            false,
+        );
         let fresh_read = handle_read(file, false).text;
         let fresh_rows = fresh_read
             .lines()

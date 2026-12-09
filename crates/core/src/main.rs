@@ -398,6 +398,13 @@ fn daemon_route(command: &Commands) -> Option<(&'static str, Value)> {
             if cmd.safe || cmd.verbose {
                 return None;
             }
+            // Structured JSON input has no daemon equivalent yet: the
+            // daemon route builds a text `patch` argument, so a JSON
+            // document would be parsed as DSL and rejected. Run locally
+            // instead (same precedent as ranged reads).
+            if cmd.input_format == hashline::cli::InputFormat::Json {
+                return None;
+            }
             Some((
                 "patch",
                 serde_json::json!({
@@ -1099,6 +1106,7 @@ mod tests {
             safe: true,
             emit_anchors: false,
             strict: false,
+            input_format: hashline::cli::InputFormat::Text,
         });
         assert!(daemon_route(&patch_safe).is_none());
 
@@ -1171,6 +1179,7 @@ mod tests {
             safe: false,
             emit_anchors: true,
             strict: false,
+            input_format: hashline::cli::InputFormat::Text,
         });
         let (name, args) = daemon_route(&patch).unwrap();
         assert_eq!(name, "patch");
@@ -1188,6 +1197,16 @@ mod tests {
         });
         let (_, args) = daemon_route(&patch_json).unwrap();
         assert_eq!(args["json"], true);
+
+        // Structured JSON input is never routed to the daemon.
+        let patch_json_input = Commands::Patch(PatchCmd {
+            input_format: hashline::cli::InputFormat::Json,
+            ..match &patch {
+                Commands::Patch(c) => c.clone(),
+                _ => unreachable!(),
+            }
+        });
+        assert!(daemon_route(&patch_json_input).is_none());
 
         let write = Commands::Write(WriteCmd {
             file: PathBuf::from("a.txt"),
