@@ -217,7 +217,7 @@ mod tests {
         let m = &v["matches"][0];
         assert_eq!(m["n"], 2);
         assert_eq!(m["content"], "beta");
-        assert_eq!(m["hash"].as_str().unwrap().len(), 2);
+        assert_eq!(m["hash"].as_str().unwrap().len(), 4);
     }
 
     #[test]
