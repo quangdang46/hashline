@@ -19,6 +19,7 @@ pub struct Cli {
 pub enum Commands {
     Read(ReadCmd),
     Search(SearchCmd),
+    Verify(VerifyCmd),
     Patch(PatchCmd),
     Write(WriteCmd),
     FindBlock(FindBlockCmd),
@@ -67,6 +68,15 @@ pub struct SearchCmd {
     /// Maximum number of matches to report.
     #[arg(long)]
     pub limit: Option<usize>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "Verify that anchors (N:hh) still match the file content")]
+pub struct VerifyCmd {
+    pub file: PathBuf,
+    pub anchors: Vec<String>,
     #[arg(long)]
     pub json: bool,
 }
