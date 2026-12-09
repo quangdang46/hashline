@@ -1442,20 +1442,16 @@ pub fn apply_edits_with_clipboard(
                 }
                 if let Some(expected) = expected_hash {
                     let anchor_index = anchor_line.wrapping_sub(1);
-                    if anchor_index < orig_len && !expected.matches(entries[anchor_index].short_hash16) {
+                    if anchor_index < orig_len
+                        && !expected.matches(entries[anchor_index].short_hash16)
+                    {
                         return Err(HashlineError::StaleAnchor {
-                            anchor: format!(
-                                "{}:{}",
-                                anchor_line,
-                                expected.render()
-                            )
-                            .into(),
+                            anchor: format!("{}:{}", anchor_line, expected.render()).into(),
                             line: anchor_line,
                             expected: expected.render().into(),
-                            actual: expected.render_actual(
-                                entries[anchor_index].short_hash16,
-                            )
-                            .into(),
+                            actual: expected
+                                .render_actual(entries[anchor_index].short_hash16)
+                                .into(),
                             path: path.display().to_string().into(),
                             relocated_suffix: String::new().into(),
                         });
@@ -1507,18 +1503,13 @@ pub fn apply_edits_with_clipboard(
                                     && !expected.matches(entries[anchor_index].short_hash16)
                                 {
                                     return Err(HashlineError::StaleAnchor {
-                                        anchor: format!(
-                                            "{}:{}",
-                                            anchor.line,
-                                            expected.render()
-                                        )
-                                        .into(),
+                                        anchor: format!("{}:{}", anchor.line, expected.render())
+                                            .into(),
                                         line: anchor.line,
                                         expected: expected.render().into(),
-                                        actual: expected.render_actual(
-                                            entries[anchor_index].short_hash16,
-                                        )
-                                        .into(),
+                                        actual: expected
+                                            .render_actual(entries[anchor_index].short_hash16)
+                                            .into(),
                                         path: path.display().to_string().into(),
                                         relocated_suffix: String::new().into(),
                                     });
@@ -1619,18 +1610,13 @@ pub fn apply_edits_with_clipboard(
                                     && !expected.matches(entries[anchor_index].short_hash16)
                                 {
                                     return Err(HashlineError::StaleAnchor {
-                                        anchor: format!(
-                                            "{}:{}",
-                                            anchor.line,
-                                            expected.render()
-                                        )
-                                        .into(),
+                                        anchor: format!("{}:{}", anchor.line, expected.render())
+                                            .into(),
                                         line: anchor.line,
                                         expected: expected.render().into(),
-                                        actual: expected.render_actual(
-                                            entries[anchor_index].short_hash16,
-                                        )
-                                        .into(),
+                                        actual: expected
+                                            .render_actual(entries[anchor_index].short_hash16)
+                                            .into(),
                                         path: path.display().to_string().into(),
                                         relocated_suffix: String::new().into(),
                                     });
@@ -1705,20 +1691,16 @@ pub fn apply_edits_with_clipboard(
                     (cursor, expected_hash)
                 {
                     let anchor_index = a.line.wrapping_sub(1);
-                    if anchor_index < orig_len && !expected.matches(entries[anchor_index].short_hash16) {
+                    if anchor_index < orig_len
+                        && !expected.matches(entries[anchor_index].short_hash16)
+                    {
                         return Err(HashlineError::StaleAnchor {
-                            anchor: format!(
-                                "{}:{}",
-                                a.line,
-                                expected.render()
-                            )
-                            .into(),
+                            anchor: format!("{}:{}", a.line, expected.render()).into(),
                             line: a.line,
                             expected: expected.render().into(),
-                            actual: expected.render_actual(
-                                entries[anchor_index].short_hash16,
-                            )
-                            .into(),
+                            actual: expected
+                                .render_actual(entries[anchor_index].short_hash16)
+                                .into(),
                             path: path.display().to_string().into(),
                             relocated_suffix: String::new().into(),
                         });
@@ -1758,20 +1740,16 @@ pub fn apply_edits_with_clipboard(
                 // Hash validation on the first anchor line, like DEL.
                 if let Some(expected) = expected_hash {
                     let anchor_index = start_line.wrapping_sub(1);
-                    if anchor_index < orig_len && !expected.matches(entries[anchor_index].short_hash16) {
+                    if anchor_index < orig_len
+                        && !expected.matches(entries[anchor_index].short_hash16)
+                    {
                         return Err(HashlineError::StaleAnchor {
-                            anchor: format!(
-                                "{}:{}",
-                                start_line,
-                                expected.render()
-                            )
-                            .into(),
+                            anchor: format!("{}:{}", start_line, expected.render()).into(),
                             line: start_line,
                             expected: expected.render().into(),
-                            actual: expected.render_actual(
-                                entries[anchor_index].short_hash16,
-                            )
-                            .into(),
+                            actual: expected
+                                .render_actual(entries[anchor_index].short_hash16)
+                                .into(),
                             path: path.display().to_string().into(),
                             relocated_suffix: String::new().into(),
                         });
@@ -1885,17 +1863,14 @@ pub fn apply_edits_with_clipboard(
                 // (Bug #89-2: validate block-anchor hash just like line ops)
                 if let Some(expected) = expected_hash {
                     let anchor_idx = line_no.wrapping_sub(1);
-                    if anchor_idx < orig_len && !expected.matches(entries[anchor_idx].short_hash16) {
+                    if anchor_idx < orig_len && !expected.matches(entries[anchor_idx].short_hash16)
+                    {
                         return Err(HashlineError::StaleAnchor {
-                            anchor: format!(
-                                "{}:{}",
-                                line_no,
-                                expected.render()
-                            )
-                            .into(),
+                            anchor: format!("{}:{}", line_no, expected.render()).into(),
                             line: line_no,
                             expected: expected.render().into(),
-                            actual: expected.render_actual(entries[anchor_idx].short_hash16)
+                            actual: expected
+                                .render_actual(entries[anchor_idx].short_hash16)
                                 .into(),
                             path: path.display().to_string().into(),
                             relocated_suffix: String::new().into(),
