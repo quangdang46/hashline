@@ -311,15 +311,15 @@ fn render_patch_output<W: Write, E: Write>(
                 cmd.file.display(),
                 changeset.file_hash
             )?;
-            use crate::hash::write_short_hash_bytes;
-            let mut hash_buf = [0u8; 2];
+            use crate::hash::write_short_hash16_bytes;
+            let mut hash_buf = [0u8; 4];
             for (i, content) in lines
                 .expect("verbose patch output needs the full line list")
                 .iter()
                 .enumerate()
             {
-                let short = crate::hash::short_hash_value_indexed(content, i + 1);
-                write_short_hash_bytes(&mut hash_buf, short);
+                let short = crate::hash::short_hash_value16_indexed(content, i + 1);
+                write_short_hash16_bytes(&mut hash_buf, short);
                 let hash_str = unsafe { std::str::from_utf8_unchecked(&hash_buf) };
                 writeln!(ctx.stdout(), "{}:{}|{}", i + 1, hash_str, content)?;
             }
@@ -1027,7 +1027,7 @@ fn compute_changeset(
     trailing_newline: bool,
     want_anchors: bool,
 ) -> ChangeSet {
-    use crate::hash::{compute_file_hash, short_hash_value_indexed};
+    use crate::hash::{compute_file_hash, short_hash_value16_indexed};
 
     // Pending change rows as (1-based line, content) — see the Insert arm.
     let mut modified_raw: Vec<(usize, &str)> = Vec::new();
@@ -1133,7 +1133,7 @@ fn compute_changeset(
         rows.into_iter()
             .map(|(line, content)| ChangedLine {
                 line,
-                hash: crate::hash::format_short_hash(short_hash_value_indexed(content, line)),
+                hash: crate::hash::format_short_hash16(short_hash_value16_indexed(content, line)),
                 content: content.to_string(),
             })
             .collect()
@@ -1165,7 +1165,7 @@ fn compute_changeset(
             .enumerate()
             .map(|(i, content)| ChangedLine {
                 line: i + 1,
-                hash: crate::hash::format_short_hash(short_hash_value_indexed(content, i + 1)),
+                hash: crate::hash::format_short_hash16(short_hash_value16_indexed(content, i + 1)),
                 content: content.clone(),
             })
             .collect()
