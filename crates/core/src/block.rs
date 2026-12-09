@@ -11,6 +11,8 @@
 //! it runs, no `block` edits remain, so the applier (and recovery) only ever see
 //! resolved edits.
 
+use crate::hash::AnchorHash;
+
 use crate::types::{
     Anchor, BlockMode, BlockResolver, BlockResolverRequest, BlockSpan, Cursor, Edit, InsertMode,
 };
@@ -25,8 +27,8 @@ pub enum BlockResolveError {
     /// (and attempt snapshot recovery) rather than a generic block failure.
     StaleAnchor {
         line: usize,
-        expected: u8,
-        actual: u8,
+        expected: AnchorHash,
+        actual: u16,
     },
 }
 
@@ -41,8 +43,8 @@ impl std::fmt::Display for BlockResolveError {
             } => write!(
                 f,
                 "line {line} content changed since last read (expected hash {}, got {})",
-                crate::hash::format_short_hash(*expected),
-                crate::hash::format_short_hash(*actual)
+                expected.render(),
+                expected.render_actual(*actual)
             ),
         }
     }
@@ -86,7 +88,7 @@ pub fn resolve_block_edits(
     // the same position-seeded scheme `read` reports (so symbol-only lines
     // validate too). Done before lowering, because the lowered edits no longer
     // carry the anchor the caller referenced.
-    let anchor_hashes: Option<Vec<u8>> = edits
+    let anchor_hashes: Option<Vec<u16>> = edits
         .iter()
         .any(|e| {
             matches!(
@@ -106,7 +108,7 @@ pub fn resolve_block_edits(
             lines
                 .iter()
                 .enumerate()
-                .map(|(i, line)| crate::hash::short_hash_value_indexed(line, i + 1))
+                .map(|(i, line)| crate::hash::short_hash_value16_indexed(line, i + 1))
                 .collect()
         });
 
@@ -130,7 +132,7 @@ pub fn resolve_block_edits(
         if let (Some(expected), Some(hashes)) = (expected_hash, anchor_hashes.as_ref()) {
             let idx = anchor.line.wrapping_sub(1);
             if let Some(actual) = hashes.get(idx) {
-                if *expected != *actual {
+                if !expected.matches(*actual) {
                     return Err(BlockResolveError::StaleAnchor {
                         line: anchor.line,
                         expected: *expected,
