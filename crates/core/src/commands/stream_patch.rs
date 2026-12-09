@@ -636,38 +636,6 @@ fn classify_paste<'a>(
     Some((op, info))
 }
 
-/// Changeset-parity gates for streamed `CUT`/`PUT` pairs. The bytes
-/// are right for any move — the writer just deletes a range and
-/// inserts the captured lines elsewhere — but the reported changeset
-/// must also match the normal path's LCS diff, and the LCS aligns a
-/// moved block only when the move is unambiguous:
-///
-/// * the paste must land outside the cut's own span: pasting inside
-///   it is a net identity (the LCS reports nothing) while the segment
-///   model would report the delete + insert;
-/// * the cut must be shorter than the run of lines it jumps over
-///   (`k < d`): when the cut is longer, the LCS aligns the cut block
-///   as equal and reports the jumped-over lines as moved instead, and
-///   when the lengths tie the LCS tie-break decides — either way the
-///   segment model and the LCS disagree;
-/// * the pasted lines must occur nowhere else in the file: a pasted
-///   line byte-identical to any other line lets the LCS align the
-///   paste with that line and report a different line as deleted (or
-///   a different line number as inserted) — the same divergence the
-///   plain-op path documents for duplicate content, but here it is
-///   gated instead of accepted, because a move's whole point is
-///   which lines moved. (This subsumes the two narrower checks: the
-///   jumped-over gap lines are file lines, and lines deleted by
-///   another op are file lines too, so either overlap fails here.)
-/// * the pasted lines must not duplicate text another op inserts:
-///   the LCS would align the two copies arbitrarily and the pairing
-///   would differ. This also covers pasting one register twice.
-///
-/// `ops` are the classified ops (pre-sort); `lines` are the file's
-/// normalized lines. Only the first `total` entries of `lines` are
-/// real lines — the phantom trailing entry (when the file ends with
-/// a newline) is not a line and must not count as a duplicate.
-
 /// Lines in the 1-based interval `[lo, hi]` that no other op deletes:
 /// the jumped-over run between a `CUT` and its `PUT`, minus every line
 /// another op's range (a `DEL`, `SWAP`, or second `CUT`) covers. The
@@ -704,6 +672,37 @@ fn surviving_gap_lines(lo: usize, hi: usize, ops: &[StreamOp]) -> usize {
     (hi - lo + 1).saturating_sub(covered_len)
 }
 
+/// Changeset-parity gates for streamed `CUT`/`PUT` pairs. The bytes
+/// are right for any move — the writer just deletes a range and
+/// inserts the captured lines elsewhere — but the reported changeset
+/// must also match the normal path's LCS diff, and the LCS aligns a
+/// moved block only when the move is unambiguous:
+///
+/// * the paste must land outside the cut's own span: pasting inside
+///   it is a net identity (the LCS reports nothing) while the segment
+///   model would report the delete + insert;
+/// * the cut must be shorter than the run of lines it jumps over
+///   (`k < d`): when the cut is longer, the LCS aligns the cut block
+///   as equal and reports the jumped-over lines as moved instead, and
+///   when the lengths tie the LCS tie-break decides — either way the
+///   segment model and the LCS disagree;
+/// * the pasted lines must occur nowhere else in the file: a pasted
+///   line byte-identical to any other line lets the LCS align the
+///   paste with that line and report a different line as deleted (or
+///   a different line number as inserted) — the same divergence the
+///   plain-op path documents for duplicate content, but here it is
+///   gated instead of accepted, because a move's whole point is
+///   which lines moved. (This subsumes the two narrower checks: the
+///   jumped-over gap lines are file lines, and lines deleted by
+///   another op are file lines too, so either overlap fails here.)
+/// * the pasted lines must not duplicate text another op inserts:
+///   the LCS would align the two copies arbitrarily and the pairing
+///   would differ. This also covers pasting one register twice.
+///
+/// `ops` are the classified ops (pre-sort); `lines` are the file's
+/// normalized lines. Only the first `total` entries of `lines` are
+/// real lines — the phantom trailing entry (when the file ends with
+/// a newline) is not a line and must not count as a duplicate.
 fn check_cut_put_parity(puts: &[PutInfo], ops: &[StreamOp], lines: &[&str], total: usize) -> bool {
     // Occurrences of each distinct line in the file, for the
     // uniqueness gate below.
