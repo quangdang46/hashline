@@ -497,8 +497,12 @@ mod tests {
         let je_norm: Vec<Edit> = je.iter().map(normalize_line_num).collect();
         let de_norm: Vec<Edit> = de.iter().map(normalize_line_num).collect();
         assert_eq!(je_norm, de_norm, "JSON {json} vs DSL {dsl}");
-        // JSON line numbers are the 1-based operation positions.
-        for (pos, e) in je.iter().enumerate() {
+        // JSON line numbers are the 1-based operation positions: every
+        // edit from operation k carries line_num k (a swap lowers to two
+        // edits with the same line_num). The distinct line numbers, in
+        // order, must be exactly 1..=n with no gaps.
+        let mut seen: Vec<usize> = Vec::new();
+        for e in &je {
             let ln = match e {
                 Edit::Insert { line_num, .. }
                 | Edit::Delete { line_num, .. }
@@ -506,13 +510,12 @@ mod tests {
                 | Edit::Cut { line_num, .. }
                 | Edit::Paste { line_num, .. } => *line_num,
             };
-            assert_eq!(
-                ln,
-                pos + 1,
-                "JSON {json}: expected op line_num {}, got {ln}",
-                pos + 1
-            );
+            if seen.last() != Some(&ln) {
+                seen.push(ln);
+            }
         }
+        let expected: Vec<usize> = (1..=seen.len()).collect();
+        assert_eq!(seen, expected, "JSON {json}: line numbers are not 1..=n op positions");
         assert!(jw.is_empty(), "unexpected JSON warnings for {json}: {jw:?}");
     }
 
