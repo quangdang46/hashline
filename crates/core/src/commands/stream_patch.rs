@@ -667,6 +667,43 @@ fn classify_paste<'a>(
 /// normalized lines. Only the first `total` entries of `lines` are
 /// real lines — the phantom trailing entry (when the file ends with
 /// a newline) is not a line and must not count as a duplicate.
+
+/// Lines in the 1-based interval `[lo, hi]` that no other op deletes:
+/// the jumped-over run between a `CUT` and its `PUT`, minus every line
+/// another op's range (a `DEL`, `SWAP`, or second `CUT`) covers. The
+/// put's own source `CUT` never overlaps the interval by construction
+/// (it ends at `cut_end`, the interval starts after it — or ends
+/// before `cut_start` for a move up), so no exclusion is needed.
+/// Overlapping ranges are merged so a line is never double-counted.
+fn surviving_gap_lines(lo: usize, hi: usize, ops: &[StreamOp]) -> usize {
+    if lo > hi {
+        return 0;
+    }
+    let mut covered: Vec<(usize, usize)> = ops
+        .iter()
+        .filter_map(|op| op.range())
+        .filter(|(s, e)| *e >= lo && *s <= hi)
+        .map(|(s, e)| (s.max(lo), e.min(hi)))
+        .collect();
+    covered.sort_unstable();
+    let mut covered_len = 0usize;
+    let mut cur: Option<(usize, usize)> = None;
+    for (s, e) in covered {
+        match cur {
+            Some((cs, ce)) if s <= ce + 1 => cur = Some((cs, ce.max(e))),
+            Some((cs, ce)) => {
+                covered_len += ce - cs + 1;
+                cur = Some((s, e));
+            }
+            None => cur = Some((s, e)),
+        }
+    }
+    if let Some((cs, ce)) = cur {
+        covered_len += ce - cs + 1;
+    }
+    (hi - lo + 1).saturating_sub(covered_len)
+}
+
 fn check_cut_put_parity(puts: &[PutInfo], ops: &[StreamOp], lines: &[&str], total: usize) -> bool {
     // Occurrences of each distinct line in the file, for the
     // uniqueness gate below.
@@ -688,12 +725,18 @@ fn check_cut_put_parity(puts: &[PutInfo], ops: &[StreamOp], lines: &[&str], tota
         if put.gap >= put.cut_start - 1 && put.gap <= put.cut_end {
             return false;
         }
-        // (b) Cut shorter than the jumped-over run.
-        let d = if put.gap > put.cut_end {
-            put.gap - put.cut_end
+        // (b) Cut shorter than the jumped-over run — counting only
+        // the lines that survive. The LCS matches the gap in place
+        // only on lines another op has not deleted; when a second
+        // `CUT` eats most of the gap, the LCS matches the moved block
+        // instead and the segment pairing disagrees (it would report
+        // the paste as `modified` against the second cut's lines).
+        let (lo, hi) = if put.gap > put.cut_end {
+            (put.cut_end + 1, put.gap)
         } else {
-            (put.cut_start - 1) - put.gap
+            (put.gap + 1, put.cut_start - 1)
         };
+        let d = surviving_gap_lines(lo, hi, ops);
         if k >= d {
             return false;
         }
@@ -2972,25 +3015,25 @@ mod tests {
     }
 
     #[test]
-    fn stream_cut_put_into_other_cut_range_streams() {
-        // The paste lands inside a *different* `CUT`'s range: the
-        // pasted lines take the deleted range's place, paired
-        // front-to-front with the second cut's deleted lines.
+    fn stream_cut_put_into_other_cut_range_falls_back() {
+        // The paste lands inside a *different* `CUT`'s range — but it
+        // does NOT stream: the second cut deletes most of the
+        // jumped-over run (only lines 103-104 survive), so the cut (3
+        // lines) is longer than the surviving gap (2) and the normal
+        // path's LCS matches the moved block instead of the gap. The
+        // segment pairing would report the paste as `modified`
+        // against the second cut's lines; the normal path reports the
+        // gap lines as inserted and the second cut's lines as deleted.
         let content = big_content(150);
-        let patch_text = "CUT 100..102 @a\nPUT @a <107\nCUT 105..108 @b";
-        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
-        let lines: Vec<&str> = after.lines().collect();
-        assert_eq!(lines.len(), 146);
-        assert_eq!(lines[99], "line 103");
-        assert_eq!(lines[101], "line 100");
-        assert_eq!(lines[104], "line 109");
-        assert_eq!(cs.deleted, vec![100, 101, 102, 108]);
-        assert_eq!(cs.modified.len(), 3);
-        assert_eq!(cs.modified[0].line, 102);
-        assert_eq!(cs.modified[0].content, "line 100");
-        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
-        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
-        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+        let (taken, after) = try_stream_on(
+            &content,
+            "CUT 100..102 @a\nPUT @a <107\nCUT 105..108 @b",
+            false,
+            false,
+            false,
+        );
+        assert!(!taken);
+        assert_eq!(after, content);
     }
 
     #[test]
