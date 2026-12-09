@@ -195,6 +195,7 @@ mod tests {
         LineEntry {
             content: content.to_string(),
             short_hash: 0,
+            short_hash16: 0,
         }
     }
 
