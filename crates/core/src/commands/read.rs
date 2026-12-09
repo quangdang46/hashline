@@ -33,17 +33,15 @@ pub fn parse_read_window(
             .map(|(a, b)| (Some(a), Some(b)))
             .unwrap_or((Some(raw), None));
         let start: usize = match start_s {
-            Some(s) if !s.trim().is_empty() => s
-                .trim()
-                .parse()
-                .map_err(|_| invalid(raw.to_string()))?,
+            Some(s) if !s.trim().is_empty() => {
+                s.trim().parse().map_err(|_| invalid(raw.to_string()))?
+            }
             _ => 1,
         };
         let end: usize = match end_s {
-            Some(s) if !s.trim().is_empty() => s
-                .trim()
-                .parse()
-                .map_err(|_| invalid(raw.to_string()))?,
+            Some(s) if !s.trim().is_empty() => {
+                s.trim().parse().map_err(|_| invalid(raw.to_string()))?
+            }
             Some(_) => total,
             None => start,
         };
