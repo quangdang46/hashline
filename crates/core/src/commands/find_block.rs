@@ -4,7 +4,7 @@ use crate::cli::FindBlockCmd;
 use crate::context::CommandContext;
 use crate::document::FileContent;
 use crate::error::HashlineError;
-use crate::hash::{format_short_hash16, write_short_hash16_bytes};
+use crate::hash::{format_short_hash, format_short_hash16, write_short_hash16_bytes};
 
 /// Result JSON payload for find_block.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
