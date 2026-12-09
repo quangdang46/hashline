@@ -4,7 +4,7 @@ use crate::cli::ReadCmd;
 use crate::context::CommandContext;
 use crate::document::FileContent;
 use crate::error::HashlineError;
-use crate::hash::{format_short_hash, write_short_hash_bytes};
+use crate::hash::{format_short_hash, short_hash_value_indexed, write_short_hash_bytes};
 
 /// Parse the requested line window for `read`.
 ///
@@ -70,7 +70,6 @@ pub fn run<W: Write, E: Write>(
 ) -> Result<(), HashlineError> {
     let fc = FileContent::load(&cmd.file)?;
     let raw_lines = fc.lines();
-    let entries = fc.lines_with_hashes();
     // Visible lines exclude the phantom trailing empty segment.
     let total = if fc.trailing_newline && !raw_lines.is_empty() {
         raw_lines.len() - 1
@@ -78,6 +77,27 @@ pub fn run<W: Write, E: Write>(
         raw_lines.len()
     };
     let (start, end) = parse_read_window(cmd.range.as_deref(), cmd.offset, cmd.limit, total)?;
+
+    // Speed: hash only the lines we will emit, directly over the
+    // `&str` slices from `fc.lines()` — no `lines_with_hashes()` call,
+    // which clones every line into a `String` and hashes the whole file
+    // even for `--range 10..20` on a 500k-line file. For a full read the
+    // output is bit-for-bit identical to the old path (same hash fn,
+    // same line numbers, same phantom-line skip); for a ranged read the
+    // hashing/allocation cost is O(window) instead of O(file).
+    // `raw_lines` borrows `fc.normalized`, so the slices stay valid
+    // for the whole output loop.
+    let window: Vec<(usize, &str, u8)> = (start..=end)
+        .filter_map(|line_no| {
+            raw_lines.get(line_no - 1).map(|content| {
+                (
+                    line_no,
+                    *content,
+                    short_hash_value_indexed(content, line_no),
+                )
+            })
+        })
+        .collect();
 
     if cmd.json {
         // Stream the JSON document piecewise instead of materializing a
@@ -91,12 +111,8 @@ pub fn run<W: Write, E: Write>(
         serde_json::to_writer(&mut *out, &fc.hash)?;
         write!(out, ",\"lines\":[")?;
         let mut first = true;
-        for (i, entry) in entries.iter().enumerate() {
-            let line_no = i + 1;
-            if line_no < start || line_no > end {
-                continue;
-            }
-            if entry.content.is_empty() && i == raw_lines.len() - 1 && fc.trailing_newline {
+        for (line_no, content, short_hash) in &window {
+            if content.is_empty() && *line_no == raw_lines.len() && fc.trailing_newline {
                 continue;
             }
             if !first {
@@ -104,9 +120,9 @@ pub fn run<W: Write, E: Write>(
             }
             first = false;
             write!(out, "{{\"content\":")?;
-            serde_json::to_writer(&mut *out, &entry.content)?;
+            serde_json::to_writer(&mut *out, content)?;
             write!(out, ",\"hash\":")?;
-            serde_json::to_writer(&mut *out, &format_short_hash(entry.short_hash))?;
+            serde_json::to_writer(&mut *out, &format_short_hash(*short_hash))?;
             write!(out, ",\"n\":{}}}", line_no)?;
         }
         write!(out, "],\"path\":")?;
@@ -120,17 +136,13 @@ pub fn run<W: Write, E: Write>(
             fc.hash
         )?;
         let mut hash_buf = [0u8; 2];
-        for (i, entry) in entries.iter().enumerate() {
-            let line_no = i + 1;
-            if line_no < start || line_no > end {
+        for (line_no, content, short_hash) in &window {
+            if content.is_empty() && *line_no == raw_lines.len() && fc.trailing_newline {
                 continue;
             }
-            if entry.content.is_empty() && i == raw_lines.len() - 1 && fc.trailing_newline {
-                continue;
-            }
-            write_short_hash_bytes(&mut hash_buf, entry.short_hash);
+            write_short_hash_bytes(&mut hash_buf, *short_hash);
             let hash_str = unsafe { std::str::from_utf8_unchecked(&hash_buf) };
-            writeln!(ctx.stdout(), "{}:{}|{}", line_no, hash_str, entry.content)?;
+            writeln!(ctx.stdout(), "{}:{}|{}", line_no, hash_str, content)?;
         }
     }
 
@@ -140,6 +152,42 @@ pub fn run<W: Write, E: Write>(
 #[cfg(test)]
 mod tests {
     use super::parse_read_window;
+    use crate::context::{CommandContext, OutputMode};
+
+    fn run_read(
+        content: &str,
+        range: Option<&str>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+        json: bool,
+    ) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, content).unwrap();
+        run_read_path(&path, range, offset, limit, json)
+    }
+
+    fn run_read_path(
+        path: &std::path::Path,
+        range: Option<&str>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+        json: bool,
+    ) -> String {
+        let cmd = crate::cli::ReadCmd {
+            file: path.to_path_buf(),
+            json,
+            no_cache: false,
+            range: range.map(|s| s.to_string()),
+            offset,
+            limit,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = CommandContext::new(&mut stdout, &mut stderr, OutputMode::Compact);
+        super::run(&mut ctx, cmd).unwrap();
+        String::from_utf8(stdout).unwrap()
+    }
 
     #[test]
     fn window_defaults_to_whole_file() {
@@ -216,5 +264,40 @@ mod tests {
             parse_read_window(Some("1..5"), None, None, 0).unwrap(),
             (1, 0)
         );
+    }
+
+    #[test]
+    fn ranged_read_emits_only_window_with_original_numbers_and_hashes() {
+        // Windowed hashing must agree with a full read: same line
+        // numbers, same hashes, no phantom trailing line.
+        let content = "alpha\nbeta\ngamma\ndelta\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, content).unwrap();
+        let full = run_read_path(&path, None, None, None, false);
+        let ranged = run_read_path(&path, Some("2..3"), None, None, false);
+        let full_lines: Vec<&str> = full.lines().collect();
+        assert_eq!(full_lines[0], ranged.lines().next().unwrap()); // same header
+        assert_eq!(ranged.lines().count(), 3); // header + 2 lines
+        assert!(ranged.contains("2:"), "{ranged}");
+        assert!(ranged.contains("|beta"), "{ranged}");
+        assert!(ranged.contains("3:"), "{ranged}");
+        assert!(ranged.contains("|gamma"), "{ranged}");
+        // Hashes match the full read's rows for the same lines.
+        for row in ranged.lines().skip(1) {
+            assert!(full.contains(row), "ranged row not in full read: {row}");
+        }
+    }
+
+    #[test]
+    fn ranged_read_json_keeps_original_n_and_hash() {
+        let content = "alpha\nbeta\ngamma\n";
+        let out = run_read(content, Some("2"), None, None, true);
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        let lines = v["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["n"], 2);
+        assert_eq!(lines[0]["content"], "beta");
+        assert_eq!(lines[0]["hash"].as_str().unwrap().len(), 2);
     }
 }
