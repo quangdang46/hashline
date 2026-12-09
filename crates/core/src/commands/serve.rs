@@ -5,7 +5,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
@@ -636,8 +636,17 @@ fn handle_unix(stream: std::os::unix::net::UnixStream) -> io::Result<()> {
     let mut session = mcp::Session::new();
     let (out_tx, writer) = mcp::spawn_writer(stream.try_clone()?);
     let (req_tx, req_rx) = std::sync::mpsc::channel::<mcp::Incoming>();
+    // Channel for the server-initiated `roots/list` round-trip (issue
+    // #133), same as the stdio server (`mcp::run`).
+    let (resp_tx, resp_rx) = std::sync::mpsc::channel::<mcp::ClientResponse>();
+    let roots_stale = Arc::new(AtomicBool::new(false));
+    session.attach_roots(out_tx.clone(), resp_rx, Arc::clone(&roots_stale));
     let mut reader = io::BufReader::new(stream.try_clone()?);
-    std::thread::spawn(move || mcp::read_requests(&mut reader, req_tx));
+    let roots_reader = mcp::RootsReader {
+        response_tx: resp_tx,
+        stale: roots_stale,
+    };
+    std::thread::spawn(move || mcp::read_requests(&mut reader, req_tx, Some(roots_reader)));
 
     for incoming in req_rx {
         match incoming {
@@ -730,7 +739,9 @@ fn handle_http(mut stream: TcpStream, token: &str) -> io::Result<()> {
     // still lands — and other notifications are skipped, as before:
     // a bare `tools/call`/`patch` notification would otherwise execute
     // mutations over HTTP with no response channel to report the
-    // outcome.
+    // outcome. Likewise `notifications/roots/list_changed` is a no-op
+    // here: each HTTP request gets a fresh session with no roots
+    // channel, so roots are never fetched over HTTP.
     if request.id.is_none() {
         let _ = mcp::handle_notification(&request);
         return Ok(());
