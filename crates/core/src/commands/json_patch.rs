@@ -36,7 +36,7 @@
 use serde::Deserialize;
 
 use crate::error::HashlineError;
-use crate::hash::{parse_short_hash, AnchorHash};
+use crate::hash::{AnchorHash, parse_short_hash};
 use crate::messages::HASHLESS_ANCHOR_WARNING;
 use crate::types::{Anchor, BlockMode, Cursor, Edit, InsertMode};
 
@@ -125,7 +125,9 @@ pub fn parse_json_patch(input: &str) -> Result<(Vec<Edit>, Vec<String>), Hashlin
 }
 
 /// Parse the MCP `operations` array (already a JSON value) into edits.
-pub fn parse_json_operations(value: &serde_json::Value) -> Result<(Vec<Edit>, Vec<String>), HashlineError> {
+pub fn parse_json_operations(
+    value: &serde_json::Value,
+) -> Result<(Vec<Edit>, Vec<String>), HashlineError> {
     let ops: Vec<JsonOp> = serde_json::from_value(value.clone())?;
     lower(ops)
 }
@@ -136,7 +138,11 @@ fn rejected(op_index: usize, reason: String) -> HashlineError {
     }
 }
 
-fn parse_hash(op_index: usize, hash: &Option<String>, what: &str) -> Result<Option<AnchorHash>, HashlineError> {
+fn parse_hash(
+    op_index: usize,
+    hash: &Option<String>,
+    what: &str,
+) -> Result<Option<AnchorHash>, HashlineError> {
     match hash {
         None => Ok(None),
         Some(h) => parse_short_hash(h).ok_or_else(|| {
@@ -150,7 +156,10 @@ fn parse_hash(op_index: usize, hash: &Option<String>, what: &str) -> Result<Opti
 
 fn check_line(op_index: usize, line: usize, what: &str) -> Result<(), HashlineError> {
     if line == 0 {
-        return Err(rejected(op_index, format!("{what} is 0; line numbers are 1-based")));
+        return Err(rejected(
+            op_index,
+            format!("{what} is 0; line numbers are 1-based"),
+        ));
     }
     Ok(())
 }
@@ -167,7 +176,11 @@ fn check_range(op_index: usize, from: usize, to: usize) -> Result<(), HashlineEr
     Ok(())
 }
 
-fn require_lines(op_index: usize, lines: Option<Vec<String>>, what: &str) -> Result<Vec<String>, HashlineError> {
+fn require_lines(
+    op_index: usize,
+    lines: Option<Vec<String>>,
+    what: &str,
+) -> Result<Vec<String>, HashlineError> {
     lines.ok_or_else(|| rejected(op_index, format!("{what} requires a 'lines' array")))
 }
 
@@ -193,7 +206,9 @@ fn lower(ops: Vec<JsonOp>) -> Result<(Vec<Edit>, Vec<String>), HashlineError> {
                     hashless = true;
                 }
                 let payloads = require_lines(op_index, lines, "swap")?;
-                push_replace(&mut edits, &mut index, line_num, line, line, h, None, payloads);
+                push_replace(
+                    &mut edits, &mut index, line_num, line, line, h, None, payloads,
+                );
             }
             JsonOp::SwapRange {
                 from,
@@ -247,7 +262,10 @@ fn lower(ops: Vec<JsonOp>) -> Result<(Vec<Edit>, Vec<String>), HashlineError> {
                 let (cursor, expected) = match at {
                     InsertAt::Before | InsertAt::After => {
                         let l = line.ok_or_else(|| {
-                            rejected(op_index, "insert 'before'/'after' requires 'line'".to_string())
+                            rejected(
+                                op_index,
+                                "insert 'before'/'after' requires 'line'".to_string(),
+                            )
                         })?;
                         check_line(op_index, l, "line")?;
                         let h = parse_hash(op_index, &hash, "hash")?;
@@ -560,10 +578,8 @@ mod tests {
 
     #[test]
     fn hashless_op_warns_like_dsl() {
-        let (_edits, warnings) = parse_json_patch(
-            r#"{"operations":[{"op":"delete","line":10}]}"#,
-        )
-        .unwrap();
+        let (_edits, warnings) =
+            parse_json_patch(r#"{"operations":[{"op":"delete","line":10}]}"#).unwrap();
         assert!(warnings.contains(&HASHLESS_ANCHOR_WARNING.to_string()));
     }
 
@@ -577,38 +593,28 @@ mod tests {
 
     #[test]
     fn unknown_op_is_rejected() {
-        let err = parse_json_patch(
-            r#"{"operations":[{"op":"explode","line":1}]}"#,
-        )
-        .unwrap_err();
+        let err = parse_json_patch(r#"{"operations":[{"op":"explode","line":1}]}"#).unwrap_err();
         assert!(matches!(err, HashlineError::Json(_)), "{err}");
     }
 
     #[test]
     fn bad_hash_is_rejected_with_op_index() {
-        let err = parse_json_patch(
-            r#"{"operations":[{"op":"delete","line":1,"hash":"xyz"}]}"#,
-        )
-        .unwrap_err();
+        let err = parse_json_patch(r#"{"operations":[{"op":"delete","line":1,"hash":"xyz"}]}"#)
+            .unwrap_err();
         assert!(matches!(err, HashlineError::PatchRejected { .. }), "{err}");
         assert!(err.to_string().contains("operation 1"), "{err}");
     }
 
     #[test]
     fn line_zero_is_rejected() {
-        let err = parse_json_patch(
-            r#"{"operations":[{"op":"delete","line":0}]}"#,
-        )
-        .unwrap_err();
+        let err = parse_json_patch(r#"{"operations":[{"op":"delete","line":0}]}"#).unwrap_err();
         assert!(matches!(err, HashlineError::PatchRejected { .. }), "{err}");
     }
 
     #[test]
     fn reversed_range_is_rejected() {
-        let err = parse_json_patch(
-            r#"{"operations":[{"op":"delete_range","from":5,"to":2}]}"#,
-        )
-        .unwrap_err();
+        let err = parse_json_patch(r#"{"operations":[{"op":"delete_range","from":5,"to":2}]}"#)
+            .unwrap_err();
         assert!(matches!(err, HashlineError::PatchRejected { .. }), "{err}");
     }
 
@@ -623,19 +629,15 @@ mod tests {
 
     #[test]
     fn swap_without_lines_is_rejected() {
-        let err = parse_json_patch(
-            r#"{"operations":[{"op":"swap","line":1,"hash":"ab"}]}"#,
-        )
-        .unwrap_err();
+        let err =
+            parse_json_patch(r#"{"operations":[{"op":"swap","line":1,"hash":"ab"}]}"#).unwrap_err();
         assert!(matches!(err, HashlineError::PatchRejected { .. }), "{err}");
     }
 
     #[test]
     fn delete_with_lines_is_rejected() {
-        let err = parse_json_patch(
-            r#"{"operations":[{"op":"delete","line":1,"lines":["x"]}]}"#,
-        )
-        .unwrap_err();
+        let err = parse_json_patch(r#"{"operations":[{"op":"delete","line":1,"lines":["x"]}]}"#)
+            .unwrap_err();
         assert!(matches!(err, HashlineError::Json(_)), "{err}");
     }
 }
