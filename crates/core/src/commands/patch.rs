@@ -106,6 +106,27 @@ pub fn run<W: Write, E: Write>(
         });
     }
 
+    // Opt-in (issue #119): also hand back fresh anchors so the caller can
+    // chain a follow-up edit without an extra `read` round-trip. Flag or
+    // `HASHLINE_RETURN_ANCHORS=1`. Off by default to keep output token-minimal.
+    // Resolved here (before the clone/hash passes) so the streaming
+    // fast-path below can decide without paying for them.
+    let emit_anchors = cmd.emit_anchors || emit_anchors_from_env();
+    // Streaming fast-path (issue #132): a single simple op on a large LF
+    // file is streamed line-by-line to an atomic temp file instead of
+    // cloning the whole file, hashing every line, and joining it back.
+    // Returns Some(changeset) when taken; None falls through to the
+    // normal path. Verbose mode is excluded by eligibility (it dumps
+    // the full file from `lines`).
+    if !cmd.dry_run {
+        if let Some(changeset) =
+            crate::commands::stream_patch::try_stream_patch(ctx, &cmd, &fc, &edits, emit_anchors)?
+        {
+            render_patch_output(ctx, &cmd, &changeset, emit_anchors, None)?;
+            return Ok(());
+        }
+    }
+
     // Split on newlines. Drop the trailing empty segment that split('\n')
     // produces when a file ends with '\n' — we add it back on join.
     let mut lines: Vec<String> = split_normalized(text);
@@ -121,12 +142,6 @@ pub fn run<W: Write, E: Write>(
     } else {
         fc.lines_without_hashes()
     };
-    // Opt-in (issue #119): also hand back fresh anchors so the caller can
-    // chain a follow-up edit without an extra `read` round-trip. Flag or
-    // `HASHLINE_RETURN_ANCHORS=1`. Off by default to keep output token-minimal.
-    // Resolved before apply so the changeset knows whether to pay for the
-    // full-file anchor listing.
-    let emit_anchors = cmd.emit_anchors || emit_anchors_from_env();
     // Dry-run only needs the applied lines for `format_diff` — skip the
     // changeset diff, result-file hash, and anchor listing entirely.
     let changeset = if cmd.dry_run {
@@ -224,6 +239,23 @@ pub fn run<W: Write, E: Write>(
     // of a silent OK.
     write_patch_output(&cmd.file, &final_text, &fc, cmd.safe)?;
 
+    render_patch_output(ctx, &cmd, &changeset, emit_anchors, Some(&lines))?;
+
+    Ok(())
+}
+
+/// Render a patch result (compact / verbose / JSON / NDJSON) from a
+/// [`ChangeSet`]. Shared by the normal apply path (which passes the full
+/// mutated line list, needed for the verbose full-file dump) and the
+/// streaming fast-path (which passes `None` — verbose mode is excluded
+/// from the fast-path, so the verbose arm never runs with `None`).
+fn render_patch_output<W: Write, E: Write>(
+    ctx: &mut CommandContext<'_, W, E>,
+    cmd: &PatchCmd,
+    changeset: &ChangeSet,
+    emit_anchors: bool,
+    lines: Option<&[String]>,
+) -> Result<(), HashlineError> {
     // Render output based on output mode.
     match ctx.output_mode() {
         crate::context::OutputMode::Compact => {
@@ -261,7 +293,7 @@ pub fn run<W: Write, E: Write>(
                 writeln!(ctx.stdout(), "-{}", line_num)?;
             }
             if emit_anchors {
-                write_updated_anchors(ctx.stdout(), &cmd.file.display().to_string(), &changeset)?;
+                write_updated_anchors(ctx.stdout(), &cmd.file.display().to_string(), changeset)?;
             }
         }
         crate::context::OutputMode::Verbose => {
@@ -274,7 +306,11 @@ pub fn run<W: Write, E: Write>(
             )?;
             use crate::hash::write_short_hash_bytes;
             let mut hash_buf = [0u8; 2];
-            for (i, content) in lines.iter().enumerate() {
+            for (i, content) in lines
+                .expect("verbose patch output needs the full line list")
+                .iter()
+                .enumerate()
+            {
                 let short = crate::hash::short_hash_value_indexed(content, i + 1);
                 write_short_hash_bytes(&mut hash_buf, short);
                 let hash_str = unsafe { std::str::from_utf8_unchecked(&hash_buf) };
@@ -385,7 +421,7 @@ pub fn run<W: Write, E: Write>(
                 writeln!(ctx.stdout(), "-{}", line_num)?;
             }
             if emit_anchors {
-                write_updated_anchors(ctx.stdout(), &cmd.file.display().to_string(), &changeset)?;
+                write_updated_anchors(ctx.stdout(), &cmd.file.display().to_string(), changeset)?;
             }
         }
     }
