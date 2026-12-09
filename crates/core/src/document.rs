@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use memchr::memchr;
 use memmap2::Mmap;
@@ -39,9 +40,16 @@ const MAX_HASH_WORKERS: usize = 16;
 pub struct FileContent {
     pub path: PathBuf,
     /// Raw text as read from disk (before any normalization).
-    pub raw: String,
+    ///
+    /// `Arc<str>` so a plain LF file with no BOM can share one allocation
+    /// with `normalized` instead of paying a second full-file memcpy on
+    /// every load (see [`FileContent::load`]).
+    pub raw: Arc<str>,
     /// LF-normalized, BOM-stripped text.
-    pub normalized: String,
+    ///
+    /// Shares its allocation with `raw` when the on-disk text is already
+    /// LF-normalized (no BOM, no `'\r'`); a separate allocation otherwise.
+    pub normalized: Arc<str>,
     /// The UTF-8 BOM marker stripped from `raw` — `"\u{FEFF}"` when present,
     /// empty otherwise. Write-back paths re-attach it so a patch/write does
     /// not silently strip the file's encoding marker.
@@ -65,8 +73,8 @@ impl FileContent {
         if bytes.is_empty() {
             return Ok(FileContent {
                 path: path.to_path_buf(),
-                raw: String::new(),
-                normalized: String::new(),
+                raw: Arc::from(""),
+                normalized: Arc::from(""),
                 bom: String::new(),
                 newline: NewlineStyle::Lf,
                 trailing_newline: false,
@@ -97,14 +105,15 @@ impl FileContent {
         // the per-char/byte normalize pass and the full EOL histogram scan
         // for the overwhelming majority of files. The `memchr` probe is
         // SIMD-speed, so even CRLF files only pay one extra scan.
-        let (newline, normalized) = if memchr(b'\r', body.as_bytes()).is_some() {
-            (
-                NewlineStyle::from_normalize(crate::normalize::detect_line_ending(body)),
-                crate::normalize::normalize_to_lf(body),
-            )
-        } else {
-            (NewlineStyle::Lf, body.to_owned())
-        };
+        let (newline, normalized): (NewlineStyle, Arc<str>) =
+            if memchr(b'\r', body.as_bytes()).is_some() {
+                (
+                    NewlineStyle::from_normalize(crate::normalize::detect_line_ending(body)),
+                    Arc::from(crate::normalize::normalize_to_lf(body)),
+                )
+            } else {
+                (NewlineStyle::Lf, Arc::from(body))
+            };
         // `trailing_newline` must be computed on the *normalized* text, not
         // the raw bytes: a pure-CR file ("a\rb\r") has no '\n' in raw form,
         // so checking `raw.ends_with('\n')` reported false while
@@ -112,10 +121,17 @@ impl FileContent {
         // line in `read`/`find-block` output that `patch` then rejected.
         let trailing_newline = normalized.ends_with('\n');
         let hash_val = hash::compute_file_hash(&normalized);
-        // One owned copy of the on-disk text (BOM included); `normalized`
-        // above is the second. Previously this path made three full copies
-        // (raw + strip_bom + normalize_to_lf).
-        let raw = text.to_owned();
+        // `raw` and `normalized` are byte-identical when the file has no
+        // BOM and no `'\r'` (the common LF case) — share one allocation
+        // via `Arc` instead of paying a second full-file memcpy on every
+        // load. `Arc::clone` is a refcount bump; the allocation is freed
+        // when the last handle drops. CRLF/BOM files still get a separate
+        // `raw` (BOM included, original endings) because the bytes differ.
+        let raw: Arc<str> = if bom.is_empty() {
+            Arc::clone(&normalized)
+        } else {
+            Arc::from(text)
+        };
 
         Ok(FileContent {
             path: path.to_path_buf(),
@@ -410,10 +426,37 @@ mod tests {
         let fc = FileContent::load(&path).unwrap();
 
         assert_eq!(fc.bom, "\u{FEFF}");
-        assert_eq!(fc.normalized, "alpha\nbeta\n");
+        assert_eq!(fc.normalized.as_ref(), "alpha\nbeta\n");
         // The file hash is computed over the normalized text, so a BOM
         // file and its BOM-less twin report the same hash.
         assert_eq!(fc.hash, hash::compute_file_hash("alpha\nbeta\n"));
+    }
+
+    #[test]
+    fn test_load_lf_file_shares_raw_and_normalized_allocation() {
+        // The common case: plain LF, no BOM — one allocation, two handles.
+        let (_dir, path) = write_temp_file("alpha\nbeta\n");
+        let fc = FileContent::load(&path).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&fc.raw, &fc.normalized));
+        assert_eq!(fc.raw.as_ref(), "alpha\nbeta\n");
+    }
+
+    #[test]
+    fn test_load_crlf_file_keeps_separate_allocations() {
+        let (_dir, path) = write_temp_file("alpha\r\nbeta\r\n");
+        let fc = FileContent::load(&path).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&fc.raw, &fc.normalized));
+        assert_eq!(fc.raw.as_ref(), "alpha\r\nbeta\r\n");
+        assert_eq!(fc.normalized.as_ref(), "alpha\nbeta\n");
+    }
+
+    #[test]
+    fn test_load_bom_file_keeps_separate_allocations() {
+        let (_dir, path) = write_temp_file("\u{FEFF}alpha\nbeta\n");
+        let fc = FileContent::load(&path).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&fc.raw, &fc.normalized));
+        assert!(fc.raw.starts_with("\u{FEFF}"));
+        assert_eq!(fc.normalized.as_ref(), "alpha\nbeta\n");
     }
 
     #[test]
@@ -430,7 +473,7 @@ mod tests {
         let fc = FileContent::load(&path).unwrap();
 
         assert_eq!(fc.newline, NewlineStyle::Cr);
-        assert_eq!(fc.normalized, "alpha\nbeta\n");
+        assert_eq!(fc.normalized.as_ref(), "alpha\nbeta\n");
         // The trailing '\r' IS a terminator — this is what the old
         // raw-bytes check got wrong (it looked for '\n' only).
         assert!(fc.trailing_newline);
@@ -584,8 +627,8 @@ mod tests {
     fn make_fc(content: &str) -> FileContent {
         FileContent {
             path: PathBuf::from("demo.txt"),
-            raw: content.to_string(),
-            normalized: content.to_string(),
+            raw: content.into(),
+            normalized: content.into(),
             bom: String::new(),
             newline: NewlineStyle::Lf,
             trailing_newline: content.ends_with('\n'),
