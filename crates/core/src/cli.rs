@@ -35,6 +35,17 @@ pub struct ReadCmd {
     pub file: PathBuf,
     #[arg(long)]
     pub json: bool,
+    /// Read only lines START..END (1-based, inclusive), e.g. `--range 10..20`.
+    /// Takes precedence over `--offset`/`--limit`. The `[path#hash]` header
+    /// still reports the full-file hash.
+    #[arg(long, value_name = "START..END")]
+    pub range: Option<String>,
+    /// First line to return (1-based). Used with `--limit`; ignored when `--range` is set.
+    #[arg(long)]
+    pub offset: Option<usize>,
+    /// Maximum number of lines to return. Used with `--offset`; ignored when `--range` is set.
+    #[arg(long)]
+    pub limit: Option<usize>,
     /// Retired flag: `read` never consults the snapshot cache, so there is
     /// nothing to skip. Kept (skipped by clap) for struct-literal callers.
     #[arg(skip)]
