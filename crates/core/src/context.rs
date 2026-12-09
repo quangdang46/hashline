@@ -71,6 +71,9 @@ pub fn output_mode_for(command: &Commands) -> OutputMode {
         Commands::Remove(cmd) => flag_mode(cmd.json, cmd.verbose),
         Commands::Rename(cmd) => flag_mode(cmd.json, cmd.verbose),
         Commands::Update(cmd) => flag_mode(cmd.json, false),
+        Commands::Snapshot(cmd) => flag_mode(cmd.json, false),
+        Commands::Snapshots(cmd) => flag_mode(cmd.json, false),
+        Commands::SnapshotRestore(cmd) => flag_mode(cmd.json, false),
         Commands::Serve(_) | Commands::Mcp(_) => OutputMode::Verbose,
     }
 }
@@ -87,6 +90,7 @@ pub fn json_pretty_for(command: &Commands) -> bool {
         Commands::FindBlock(cmd) => cmd.pretty,
         Commands::Guide(_) | Commands::Remove(_) | Commands::Rename(_) => false,
         Commands::Update(_) => false,
+        Commands::Snapshot(_) | Commands::Snapshots(_) | Commands::SnapshotRestore(_) => false,
         Commands::Serve(_) | Commands::Mcp(_) => false,
     }
 }
