@@ -28,7 +28,7 @@ curl -fsSL "https://raw.githubusercontent.com/quangdang46/hashline/main/install.
 
 ## 🤖 Agent Quickstart (MCP / Robot Mode)
 
-hashline ships an 8-tool MCP server (plus file resources) that works with Claude Code, Codex, Cursor, Windsurf, Gemini CLI, and OpenCode. The installer auto-configures it.
+hashline ships an 8-tool MCP server (plus file resources, prompts, cancellation, and progress) that works with Claude Code, Codex, Cursor, Windsurf, Gemini CLI, and OpenCode. The installer auto-configures it.
 
 ```bash
 # MCP stdio server (auto-wired by installer)
@@ -46,6 +46,8 @@ hashline patch src/auth.js 'SWAP 2:b2c4:
 # Dry-run before applying
 hashline patch src/auth.js 'DEL 3' --dry-run
 ```
+
+**Prompts, cancellation, progress** — `prompts/list` + `prompts/get` offer three agent prompts (`edit-with-anchors`, `multi-file-edit`, `find-and-patch`) that walk through read → patch with `N:hhhh` anchors. A client can cancel a request with a `notifications/cancelled` notification; a request cancelled before it starts answers `-32800` without executing, and a streaming patch or large read cancelled mid-flight aborts with `-32800` (the patch write is atomic, so a cancelled patch leaves the file unchanged — the load+hash pass, the normal patch apply path, `search`, and `verify` are not interruptible mid-flight). Supplying a `progressToken` in a request's `params._meta` makes long reads and streaming patches emit `notifications/progress` every 4096 lines; no token means no progress, and progress is not available over HTTP.
 
 **Output architecture** — agent-first, token-minimal by default:
 
@@ -278,7 +280,7 @@ EOF
 | `rename` | Rename (move) a file (`--force` overwrites destination) | |
 | `guide` | Interactive user guide — always matches your binary | built-in |
 | `serve` | daemon over Unix socket or HTTP | `hashline guide` → _Daemon Mode_ |
-| `mcp` | MCP stdio server (8 tools + file resources) | `hashline guide` → _MCP Mode_ |
+| `mcp` | MCP stdio server (8 tools + file resources + prompts, cancellation, progress) | `hashline guide` → _MCP Mode_ |
 | `update` | Self-update the binary from GitHub Releases (SHA-256 verified) | `hashline update --check` |
 
 ---
@@ -365,7 +367,7 @@ INS.POST 2:
 
 ## FAQ
 
-**Does `hashline` work with Claude Code's built-in tools?** Yes — `hashline mcp` exposes a stdio MCP server with 8 tools (`read`, `patch`, `write`, `find_block`, `search`, `verify`, `remove_file`, `rename_file`) and file resources (`hashline://file/<path>` URIs via `resources/list` + `resources/read`) that any MCP-capable agent can call. The install script auto-configures it.
+**Does `hashline` work with Claude Code's built-in tools?** Yes — `hashline mcp` exposes a stdio MCP server with 8 tools (`read`, `patch`, `write`, `find_block`, `search`, `verify`, `remove_file`, `rename_file`) and file resources (`hashline://file/<path>` URIs via `resources/list` + `resources/read`) that any MCP-capable agent can call, plus `prompts/list` + `prompts/get`, request cancellation (`notifications/cancelled`), and progress notifications for long operations. The install script auto-configures it.
 
 **Can I use `hashline` as a daemon?** Yes — `hashline serve` runs a background daemon that accepts JSON-RPC over Unix socket (default: `~/.hashline/daemon.sock`) or HTTP (`--http 17300`). Set `HASHLINE_URL` to route CLI calls through it.
 

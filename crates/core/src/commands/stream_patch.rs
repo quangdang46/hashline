@@ -49,6 +49,12 @@
 //! block ops are present; the whole-file hash pass and the join are
 //! still avoided.
 //!
+//! Cancellation and progress (issue #133): the streaming write loop
+//! checks for a client cancellation every 4096 lines (see
+//! `crate::cancel`) and reports progress when the MCP caller supplied
+//! a `progressToken`. Aborting mid-write is safe — the write is atomic
+//! and the temp file is discarded, so the original file is untouched.
+//!
 //! The reported changeset reproduces the normal path's classification
 //! exactly for accepted batches: ops with no untouched original line
 //! between them form one segment, and inside a segment deleted lines
@@ -743,8 +749,11 @@ fn stream_write(
     trailing_after: bool,
 ) -> Result<(String, usize), HashlineError> {
     let new_count = ops.iter().fold(total, |n, op| op.new_line_count(n));
+    // A request cancelled before the write starts aborts without
+    // touching the file (issue #133).
+    crate::cancel::check_cancelled()?;
     let digest: Cell<u64> = Cell::new(0);
-    crate::commands::common::atomic_write_with_check(
+    if let Err(e) = crate::commands::common::atomic_write_with_check(
         path,
         |file| {
             let mut em = Emitter {
@@ -762,6 +771,15 @@ fn stream_write(
                 op_idx += 1;
             }
             for line_no in 1..=total {
+                // Cancellation/progress checkpoint (issue #133): the
+                // write is atomic, so aborting here leaves the original
+                // file untouched — the temp file is discarded.
+                if line_no % crate::cancel::CANCEL_CHECK_LINES == 0 {
+                    crate::cancel::check_cancelled().map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::Interrupted, e.to_string())
+                    })?;
+                    crate::cancel::emit_progress(line_no as u64, total as u64);
+                }
                 if line_no < skip_until {
                     continue;
                 }
@@ -812,12 +830,24 @@ fn stream_write(
             if trailing_after && new_count > 0 {
                 em.finish_newline()?;
             }
+            // A final progress tick when at least one checkpoint fired,
+            // so the client sees the write complete.
+            if total >= crate::cancel::CANCEL_CHECK_LINES {
+                crate::cancel::emit_progress(total as u64, total as u64);
+            }
             em.out.flush()?;
             digest.set(em.hasher.digest());
             Ok(())
         },
         || crate::commands::patch::reject_if_source_drifted(path, fc),
-    )?;
+    ) {
+        // The write closure can only surface cancellation as an io
+        // error (it returns io::Result); recover the real cause here.
+        if crate::cancel::was_cancelled() {
+            return Err(HashlineError::Cancelled);
+        }
+        return Err(e);
+    }
     let written = digest.get();
     verify_streamed_hash(path, written)?;
     Ok((format!("{:04x}", (written >> 48) as u16), new_count))
@@ -1311,6 +1341,43 @@ mod tests {
         assert_eq!(cs.modified.len(), 1);
         assert_eq!(cs.modified[0].line, 100);
         assert_eq!(cs.modified[0].content, "replaced 100");
+    }
+
+    #[test]
+    fn stream_patch_cancelled_leaves_file_unchanged() {
+        // Cancellation (issue #133): a request cancelled before the
+        // write starts aborts with CANCELLED and the atomic write never
+        // renames, so the file keeps its content.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let content = big_content(5000);
+        std::fs::write(&path, &content).unwrap();
+        let fc = FileContent::load(&path).unwrap();
+        let patch_text = format!("SWAP 2500:{}:\n+patched", hh16("line 2500", 2500));
+        let (edits, _, _, _) = parse_patch(&patch_text);
+        let cmd = crate::cli::PatchCmd {
+            file: path.clone(),
+            patch: patch_text,
+            dry_run: false,
+            safe: false,
+            json: false,
+            verbose: false,
+            emit_anchors: false,
+            strict: false,
+            lock: false,
+            input_format: crate::cli::InputFormat::Text,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mode = crate::context::output_mode_for(&crate::cli::Commands::Patch(cmd.clone()));
+        let mut ctx = CommandContext::new(&mut stdout, &mut stderr, mode);
+        let id = serde_json::json!("stream-cancel-test");
+        crate::cancel::begin_request(Some(&id), None, None);
+        crate::cancel::cancel_request(&id);
+        let err = try_stream_patch(&mut ctx, &cmd, &fc, &edits, false).unwrap_err();
+        assert_eq!(err.kind(), "CANCELLED");
+        crate::cancel::end_request();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
     }
 
     #[test]

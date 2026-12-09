@@ -238,6 +238,9 @@ pub enum HashlineError {
         "anonymous register is empty — a `PUT` without `@name` needs a `CUT` earlier in the same patch"
     )]
     ClipboardEmptyAnon,
+
+    #[error("operation cancelled by client request")]
+    Cancelled,
 }
 
 /// `true` when `err` is a routine environmental I/O failure — another
@@ -320,6 +323,9 @@ impl HashlineError {
             HashlineError::FileLocked { .. } => Some(
                 "another patch is holding the lock on this file; wait for it to finish and retry, or drop --lock to run without the lock",
             ),
+            HashlineError::Cancelled => {
+                Some("the client cancelled the request; retry it if the edit is still needed")
+            }
             HashlineError::Io(err) => io_hint(err),
             HashlineError::InvalidIndentAmount { .. } => {
                 Some("use an amount like '+4' to indent or '-2' to dedent")
@@ -529,6 +535,7 @@ impl HashlineError {
             HashlineError::Json(_) => "JSON",
             HashlineError::PatchFailed { .. } => "PATCH_FAILED",
             HashlineError::UpdateFailed { .. } => "UPDATE",
+            HashlineError::Cancelled => "CANCELLED",
             _ => "ERROR",
         }
     }
@@ -590,7 +597,8 @@ impl HashlineError {
             | HashlineError::NoBlockResolver
             | HashlineError::ClipboardMissingRegister { .. }
             | HashlineError::ClipboardEmptyAnon
-            | HashlineError::UpdateFailed { .. } => None,
+            | HashlineError::UpdateFailed { .. }
+            | HashlineError::Cancelled => None,
             #[cfg(feature = "sha256-anchors")]
             HashlineError::Sha256Anchor(_) => None,
         }

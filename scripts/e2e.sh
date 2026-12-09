@@ -51,11 +51,17 @@ assert_ne() {
 }
 
 assert_contains() {
-    if printf '%s' "$2" | grep -qF -- "$3"; then _ok; else _fail "$1" "contains '$3'" "$2"; fi
+    # NOTE: grep reads the haystack from a here-string, not a printf
+    # pipe: with `set -o pipefail`, `printf ... | grep -qF` fails when
+    # grep matches early in a large output (grep exits, printf gets
+    # SIGPIPE, the pipeline status is 141) even though the match was
+    # found. The progress-on-read case (a ~600 KB read result with the
+    # notifications at the top) hit exactly that.
+    if grep -qF -- "$3" <<< "$2"; then _ok; else _fail "$1" "contains '$3'" "$2"; fi
 }
 
 assert_not_contains() {
-    if printf '%s' "$2" | grep -qF -- "$3"; then _fail "$1" "does NOT contain '$3'" "$2"; else _ok; fi
+    if grep -qF -- "$3" <<< "$2"; then _fail "$1" "does NOT contain '$3'" "$2"; else _ok; fi
 }
 
 assert_exit() {
@@ -1173,6 +1179,44 @@ case_mcp_remove_rename_tools() {
     assert_file "MCP rename_file content" "$WORK/rn2.txt" "y"
 }
 
+# ═════════════════════════════════════════════════════════════════════
+# MCP protocol depth (issue #133): prompts, cancellation, progress
+# ═════════════════════════════════════════════════════════════════════
+
+case_mcp_prompts_list() {
+    local req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/list\"}"
+    OUT=$(mcp_call "$req")
+    assert_contains "MCP prompts/list edit-with-anchors" "$OUT" "edit-with-anchors"
+    assert_contains "MCP prompts/list multi-file-edit" "$OUT" "multi-file-edit"
+    assert_contains "MCP prompts/list find-and-patch" "$OUT" "find-and-patch"
+}
+
+case_mcp_prompts_get() {
+    local req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":\"edit-with-anchors\",\"arguments\":{\"file\":\"src/x.rs\",\"goal\":\"rename the helper\"}}}"
+    OUT=$(mcp_call "$req")
+    assert_contains "MCP prompts/get file substituted" "$OUT" "src/x.rs"
+    assert_contains "MCP prompts/get goal substituted" "$OUT" "rename the helper"
+    assert_contains "MCP prompts/get references read tool" "$OUT" "read"
+}
+
+case_mcp_cancelled_request() {
+    # A notifications/cancelled for id 7, then the request with id 7,
+    # must answer -32800 without executing.
+    local cancel="{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}"
+    local req="{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}"
+    OUT=$(printf '%s\n%s\n' "$cancel" "$req" | "$HASHLINE" mcp 2>/dev/null)
+    assert_contains "MCP cancelled request answers -32800" "$OUT" '"code":-32800'
+}
+
+case_mcp_progress_on_read() {
+    seq 1 20000 > "$WORK/big.txt"
+    local req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"file\":\"$WORK/big.txt\"},\"_meta\":{\"progressToken\":\"tok-1\"}}}"
+    OUT=$(mcp_call "$req")
+    assert_contains "MCP progress notification emitted" "$OUT" "notifications/progress"
+    assert_contains "MCP progress carries the supplied token" "$OUT" "tok-1"
+    assert_contains "MCP progress final tick" "$OUT" '"progress":20000'
+}
+
 case_env_return_anchors() {
     mk f.txt "a
 b"
@@ -1278,6 +1322,10 @@ t "mcp: INS valid"                       case_mcp_ins_valid
 t "mcp: read"                            case_mcp_read
 t "mcp: write tool"                      case_mcp_write_tool
 t "mcp: remove/rename tools"             case_mcp_remove_rename_tools
+t "mcp: prompts/list"                    case_mcp_prompts_list
+t "mcp: prompts/get"                     case_mcp_prompts_get
+t "mcp: cancelled request"               case_mcp_cancelled_request
+t "mcp: progress on read"                case_mcp_progress_on_read
 
 t "anchors: qualified SWAP no warning"   case_swap_qualified_no_hashless_warning
 t "anchors: bare DEL warns"              case_del_bare_warns_hashless

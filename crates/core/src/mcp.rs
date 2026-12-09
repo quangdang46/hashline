@@ -8,7 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, mpsc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -150,7 +150,15 @@ hashline://file/<path> URIs — resources/list discovers them and
 resources/read returns the same anchored [path#HASH] + N:hhhh|content
 listing as read, so its anchors can be used in patch directly. The path
 in a URI is percent-encoded (#, ?, spaces and non-ASCII as %XX; / stays
-the separator).";
+the separator).
+
+Protocol: prompts/list offers guided workflows (edit-with-anchors,
+multi-file-edit, find-and-patch). Cancel a long request with
+notifications/cancelled — the server checks for cancellation at chunk
+boundaries while streaming patches and reads; a cancelled request
+answers -32800, and a patch cancelled mid-write leaves the file
+unchanged (the write is atomic). Pass progressToken in _meta to
+receive notifications/progress during long reads and patches.";
 
 const MCP_PATCH_FORMAT: &str = r#"Textual operations separated by newlines. Headers use 1-based line numbers; copy N:hhhh from read for hash validation at N (v1 N:hh anchors are still accepted). A trailing colon introduces payload on following lines.
 
@@ -457,6 +465,20 @@ fn handle_read(file: &str, json: bool) -> ToolOutput {
             hash::format_short_hash16(entry.short_hash16),
             entry.content
         ));
+        // Long reads are interruptible and report progress at chunk
+        // boundaries (issue #133). The load+hash pass above has no chunk
+        // loop to check, so only this emission loop is covered.
+        if (i + 1) % crate::cancel::CANCEL_CHECK_LINES == 0 {
+            if let Err(e) = crate::cancel::check_cancelled() {
+                return err_output(&e);
+            }
+            crate::cancel::emit_progress((i + 1) as u64, entries.len() as u64);
+        }
+    }
+    // A final progress tick when at least one checkpoint fired, so the
+    // client sees the read complete.
+    if entries.len() >= crate::cancel::CANCEL_CHECK_LINES {
+        crate::cancel::emit_progress(entries.len() as u64, entries.len() as u64);
     }
     ok_output_text_only(out)
 }
@@ -1301,6 +1323,22 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, JsonRpcError> {
             });
         }
     };
+    // A tool that aborted because the client cancelled the request
+    // answers as a JSON-RPC -32800 error, not a tool result: the call
+    // never completed, so there is no CallToolResult to return.
+    if output
+        .structured
+        .as_ref()
+        .and_then(|s| s.get("kind"))
+        .and_then(Value::as_str)
+        == Some("CANCELLED")
+    {
+        return Err(JsonRpcError {
+            code: crate::cancel::JSON_RPC_CANCELLED,
+            message: "request cancelled".to_string(),
+            data: None,
+        });
+    }
     Ok(tool_result(output))
 }
 
@@ -1455,6 +1493,19 @@ fn handle_resource_read(uri: &str) -> Result<Value, JsonRpcError> {
             hash::format_short_hash16(entry.short_hash16),
             entry.content
         ));
+        // Same chunk-boundary cancellation/progress contract as `read`
+        // (issue #133); a cancelled resource read answers -32800.
+        if (i + 1) % crate::cancel::CANCEL_CHECK_LINES == 0 {
+            crate::cancel::check_cancelled().map_err(|_| JsonRpcError {
+                code: crate::cancel::JSON_RPC_CANCELLED,
+                message: "request cancelled".to_string(),
+                data: None,
+            })?;
+            crate::cancel::emit_progress((i + 1) as u64, entries.len() as u64);
+        }
+    }
+    if entries.len() >= crate::cancel::CANCEL_CHECK_LINES {
+        crate::cancel::emit_progress(entries.len() as u64, entries.len() as u64);
     }
     Ok(serde_json::json!({
         "contents": [{
@@ -1463,6 +1514,298 @@ fn handle_resource_read(uri: &str) -> Result<Value, JsonRpcError> {
             "text": text,
         }],
     }))
+}
+
+// ---------------------------------------------------------------------------
+// MCP prompts — guided workflows (issue #133)
+// ---------------------------------------------------------------------------
+
+/// One argument of a guided prompt. `default` is substituted when an
+/// optional argument is absent; required arguments without a value are
+/// a -32602 error.
+struct PromptArgument {
+    name: &'static str,
+    description: &'static str,
+    required: bool,
+    default: &'static str,
+}
+
+/// A guided workflow prompt: a static template with `{arg}` placeholders
+/// substituted from the `prompts/get` arguments. Templates reference
+/// only real tool names (`read`, `patch`, `search`, `verify`,
+/// `find_block`) and the `N:hhhh` anchor format.
+struct PromptSpec {
+    name: &'static str,
+    description: &'static str,
+    arguments: &'static [PromptArgument],
+    template: &'static str,
+}
+
+const PROMPTS: &[PromptSpec] = &[
+    PromptSpec {
+        name: "edit-with-anchors",
+        description: "Guided anchored edit: read a file, then patch it by N:hhhh anchors.",
+        arguments: &[
+            PromptArgument {
+                name: "file",
+                description: "Path of the file to edit",
+                required: true,
+                default: "",
+            },
+            PromptArgument {
+                name: "goal",
+                description: "What to change in the file",
+                required: false,
+                default: "make the requested change",
+            },
+        ],
+        template: "Edit {file} to {goal}.\n\nWorkflow (use the hashline tools, not str_replace-style matching):\n1. Call read with {\"file\": \"{file}\"} and copy the 1-based N:hhhh anchors from the listing.\n2. If you need to find a line first, call search with {\"file\": \"{file}\", \"pattern\": \"<text>\"} — it returns anchors directly, without reading the whole file.\n3. Call patch with the same file and a textual patch (or an `operations` array), anchoring every target with its N:hhhh hash. Prefix payload lines with + and preserve indentation after it.\n4. If the patch reports a stale anchor, call verify with the anchors first, then read again and rebuild the patch from fresh anchors — never strip hashes to bypass the error.\n5. For a follow-up edit, use the fresh anchor listing the patch returns by default (return_updated_anchors), or call read again.",
+    },
+    PromptSpec {
+        name: "multi-file-edit",
+        description: "Safe multi-file edit: one file at a time, verify anchors, idempotent retries.",
+        arguments: &[
+            PromptArgument {
+                name: "files",
+                description: "Comma-separated paths of the files to edit",
+                required: true,
+                default: "",
+            },
+            PromptArgument {
+                name: "goal",
+                description: "The change to apply to each file",
+                required: false,
+                default: "make the requested change",
+            },
+        ],
+        template: "Apply this change across {files}: {goal}.\n\nWorkflow (one file at a time — never batch edits across files in a single patch call):\n1. For each file, call read and copy its N:hhhh anchors. Anchors are per-file; never reuse an anchor from another file.\n2. Call patch on one file, check the result, then move to the next. If a patch fails with a stale anchor, call verify for that file, read it again, and rebuild that file's patch.\n3. Pass a fresh request_id (e.g. a UUID) with each patch so a timed-out retry does not apply the same edit twice; reuse a request_id only for an exact retry of the same arguments.\n4. If another writer may touch these files, pass lock: true on patch (or set HASHLINE_LOCK=1 server-wide) to hold an exclusive lock across each patch.\n5. After all files are patched, call verify on the edited anchors to confirm they still point at the new content.",
+    },
+    PromptSpec {
+        name: "find-and-patch",
+        description: "Find lines with search, verify their anchors, then patch.",
+        arguments: &[
+            PromptArgument {
+                name: "file",
+                description: "Path of the file to search and edit",
+                required: true,
+                default: "",
+            },
+            PromptArgument {
+                name: "pattern",
+                description: "Substring or regex to find",
+                required: true,
+                default: "",
+            },
+            PromptArgument {
+                name: "goal",
+                description: "What to change on the matched lines",
+                required: false,
+                default: "make the requested change",
+            },
+        ],
+        template: "In {file}, find lines matching \"{pattern}\" and {goal}.\n\nWorkflow:\n1. Call search with {\"file\": \"{file}\", \"pattern\": \"{pattern}\"} (add \"regex\": true for a Rust regex) — it returns N:hhhh anchors without reading the whole file.\n2. Call verify with {\"file\": \"{file}\", \"anchors\": [...]} to confirm the anchors are still fresh.\n3. Call patch with the verified anchors. Use find_block first if the edit targets an enclosing block (SWAP.BLK / DEL.BLK / INS.BLK.*).\n4. If verify reports STALE or MISSING, read the file again and rebuild the patch from fresh anchors — never patch on stale anchors.",
+    },
+];
+
+/// `prompts/list`: the static guided workflows above.
+fn prompt_list() -> Value {
+    serde_json::json!({
+        "prompts": PROMPTS
+            .iter()
+            .map(|p| serde_json::json!({
+                "name": p.name,
+                "description": p.description,
+                "arguments": p
+                    .arguments
+                    .iter()
+                    .map(|a| serde_json::json!({
+                        "name": a.name,
+                        "description": a.description,
+                        "required": a.required,
+                    }))
+                    .collect::<Vec<_>>(),
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// `prompts/get`: render one prompt with `{arg}` placeholders
+/// substituted from `arguments`. An unknown prompt name or a missing
+/// required argument is a -32602 error, not an empty message.
+fn prompt_get(name: &str, args: &Value) -> Result<Value, JsonRpcError> {
+    let spec = PROMPTS
+        .iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: format!("unknown prompt: {name}"),
+            data: None,
+        })?;
+    let mut values: HashMap<&str, String> = HashMap::new();
+    for arg in spec.arguments {
+        match args.get(arg.name).and_then(Value::as_str) {
+            Some(v) => {
+                values.insert(arg.name, v.to_string());
+            }
+            None if arg.required => {
+                return Err(JsonRpcError {
+                    code: -32602,
+                    message: format!(
+                        "missing required argument '{}' for prompt '{name}'",
+                        arg.name
+                    ),
+                    data: None,
+                });
+            }
+            None => {
+                values.insert(arg.name, arg.default.to_string());
+            }
+        }
+    }
+    let mut text = spec.template.to_string();
+    for (key, value) in &values {
+        text = text.replace(&format!("{{{key}}}"), value);
+    }
+    Ok(serde_json::json!({
+        "description": spec.description,
+        "messages": [{
+            "role": "user",
+            "content": {"type": "text", "text": text},
+        }],
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Notifications, progress, and the threaded transport (issue #133)
+// ---------------------------------------------------------------------------
+
+/// Handle a JSON-RPC notification (no `id`). Returns true when the
+/// notification was consumed. Only `notifications/cancelled` is
+/// actionable: it records the request id in the process-global
+/// cancellation registry (see `crate::cancel`), so a cancel sent while
+/// another request is executing reaches the registry even though the
+/// executing thread is busy. All other notifications are ignored —
+/// they expect no response and carry nothing the server acts on.
+pub fn handle_notification(request: &JsonRpcRequest) -> bool {
+    match request.method.as_str() {
+        "notifications/cancelled" => {
+            if let Some(id) = request.params.as_ref().and_then(|p| p.get("requestId")) {
+                crate::cancel::cancel_request(id);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The MCP `progressToken` for a request lives in `params._meta`
+/// (2024-11-05). Only a string or number token is honoured; anything
+/// else is treated as no token rather than an error.
+pub(crate) fn progress_token_of(request: &JsonRpcRequest) -> Option<Value> {
+    request
+        .params
+        .as_ref()
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get("progressToken"))
+        .filter(|t| t.is_string() || t.is_number())
+        .cloned()
+}
+
+/// The `-32800` response for a request the client cancelled (MCP
+/// 2024-11-05 reserves -32800 for request cancellation).
+pub fn cancelled_response(id: Option<Value>) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0".into(),
+        id,
+        result: None,
+        error: Some(JsonRpcError {
+            code: crate::cancel::JSON_RPC_CANCELLED,
+            message: "request cancelled".to_string(),
+            data: None,
+        }),
+    }
+}
+
+/// One parsed line from a JSON-RPC stream: either a request to answer
+/// or a malformed line that deserves a -32700 parse error.
+pub(crate) enum Incoming {
+    Request(JsonRpcRequest),
+    ParseError(String),
+}
+
+/// Read JSON-RPC lines from `reader`, forwarding requests and parse
+/// errors to `tx`. Runs on its own thread so `notifications/cancelled`
+/// is consumed — and recorded in the cancellation registry — while
+/// another thread is busy executing a long request. All other
+/// notifications are dropped here (they expect no response); a
+/// notification must never execute a mutation with no channel to report
+/// the outcome. Returns when the stream ends or the receiver goes away.
+pub(crate) fn read_requests<R: BufRead>(reader: &mut R, tx: mpsc::Sender<Incoming>) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break, // EOF
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let request: JsonRpcRequest = match serde_json::from_str(trimmed) {
+            Ok(req) => req,
+            Err(e) => {
+                if tx
+                    .send(Incoming::ParseError(format!("parse error: {e}")))
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+        if request.id.is_none() {
+            // Notification: only cancellation is actionable.
+            handle_notification(&request);
+            continue;
+        }
+        if tx.send(Incoming::Request(request)).is_err() {
+            break;
+        }
+    }
+}
+
+/// Spawn the writer thread for a JSON-RPC stream: it owns `writer` and
+/// writes every line it receives (responses and progress
+/// notifications), flushing after each. The caller keeps the sender;
+/// dropping every sender ends the thread (after it drains). Returns
+/// the sender and the join handle — join it before returning from the
+/// transport so the last response is never lost to process exit.
+pub(crate) fn spawn_writer<W: Write + Send + 'static>(
+    writer: W,
+) -> (mpsc::Sender<String>, std::thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel::<String>();
+    let handle = std::thread::spawn(move || {
+        let mut writer = io::BufWriter::new(writer);
+        for msg in rx {
+            if writer.write_all(msg.as_bytes()).is_err() {
+                break;
+            }
+            if writer.flush().is_err() {
+                break;
+            }
+        }
+        let _ = writer.flush();
+    });
+    (tx, handle)
+}
+
+/// Serialize a response the way the transport writes it: one JSON line
+/// (the writer thread appends nothing — the newline is part of the
+/// message, so progress notifications and responses share one shape).
+pub(crate) fn response_line(response: &JsonRpcResponse) -> String {
+    serde_json::to_string(response).unwrap_or_default() + "\n"
 }
 
 // ---------------------------------------------------------------------------
@@ -1491,11 +1834,20 @@ impl Session {
 
 pub fn handle_request(request: &JsonRpcRequest, session: &mut Session) -> JsonRpcResponse {
     let id = request.id.clone();
+    // A request the client already cancelled answers -32800 without
+    // executing (issue #133). The entry is consumed here so a later
+    // request reusing the id is not poisoned.
+    if let Some(id_value) = &request.id {
+        if crate::cancel::is_request_cancelled(id_value) {
+            crate::cancel::clear_request(id_value);
+            return cancelled_response(id);
+        }
+    }
     let result: Result<Value, JsonRpcError> = match request.method.as_str() {
         "initialize" => {
             let info = serde_json::json!({
                 "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}, "resources": {}},
+                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                 "serverInfo": {
                     "name": "hashline",
                     "version": env!("CARGO_PKG_VERSION")
@@ -1506,6 +1858,38 @@ pub fn handle_request(request: &JsonRpcRequest, session: &mut Session) -> JsonRp
             Ok(info)
         }
         "tools/list" => Ok(serde_json::to_value(tool_list()).unwrap_or_default()),
+        "prompts/list" => Ok(prompt_list()),
+        "prompts/get" => {
+            let name = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str);
+            match name {
+                Some(name) => {
+                    let args = request
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("arguments"))
+                        .cloned()
+                        .unwrap_or(serde_json::json!({}));
+                    prompt_get(name, &args)
+                }
+                None => Err(JsonRpcError {
+                    code: -32602,
+                    message: "missing 'name' parameter for prompts/get".to_string(),
+                    data: None,
+                }),
+            }
+        }
+        "notifications/cancelled" => {
+            // A cancellation sent as a request (with an id) rather than a
+            // notification: record it and answer with an empty result.
+            // The usual notification path is handled by the transport
+            // before it reaches here.
+            handle_notification(request);
+            Ok(serde_json::json!({}))
+        }
         "resources/list" => Ok(resource_list()),
         "resources/read" => {
             let uri = request
@@ -1555,6 +1939,14 @@ pub fn handle_request(request: &JsonRpcRequest, session: &mut Session) -> JsonRp
             data: None,
         }),
     };
+
+    // The request is done: forget its cancellation entry so a later
+    // request reusing the id is not poisoned (the transport's
+    // end_request does the same for the thread-local context; clearing
+    // twice is harmless).
+    if let Some(id_value) = &request.id {
+        crate::cancel::clear_request(id_value);
+    }
 
     match result {
         Ok(data) => JsonRpcResponse {
@@ -1613,52 +2005,56 @@ pub fn dispatch_tool(
 }
 
 /// Run the MCP server (CLI entry point).
+///
+/// The transport runs on three threads (issue #133): a reader thread
+/// consumes input lines — so `notifications/cancelled` reaches the
+/// cancellation registry while another request is executing — the main
+/// thread executes one request at a time, and a writer thread owns
+/// stdout and writes responses and progress notifications as they
+/// arrive. Responses stay in request order (the main thread waits for
+/// each one before taking the next request); progress notifications
+/// interleave before their request's response. The writer thread is
+/// joined before returning so the last response is never lost to
+/// process exit; the reader thread is detached (it ends on EOF, and
+/// the process exits with it otherwise).
 pub fn run(_cmd: McpCmd) -> Result<(), HashlineError> {
-    let stdin = io::stdin().lock();
-    let stdout = io::stdout().lock();
-    let mut reader = io::BufReader::new(stdin);
-    let mut writer = io::BufWriter::new(stdout);
+    let (out_tx, writer) = spawn_writer(io::stdout());
+    let (req_tx, req_rx) = mpsc::channel::<Incoming>();
+    let mut reader = io::BufReader::new(io::stdin());
+    std::thread::spawn(move || read_requests(&mut reader, req_tx));
     let mut session = Session::new();
 
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(HashlineError::Io)?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let request: JsonRpcRequest = match serde_json::from_str(trimmed) {
-            Ok(req) => req,
-            Err(e) => {
-                write_error(
-                    &mut writer,
-                    None,
-                    -32700,
-                    &format!("parse error: {e}"),
-                    None,
-                )
-                .map_err(HashlineError::Io)?;
-                // The writer is buffered — without a flush the parse-error
-                // response never reaches the client and the request hangs.
-                writer.flush().map_err(HashlineError::Io)?;
-                continue;
+    for incoming in req_rx {
+        match incoming {
+            Incoming::ParseError(msg) => {
+                let response = JsonRpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id: Some(Value::Null),
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32700,
+                        message: msg,
+                        data: None,
+                    }),
+                };
+                if out_tx.send(response_line(&response)).is_err() {
+                    break;
+                }
             }
-        };
-
-        if request.id.is_none() {
-            continue;
+            Incoming::Request(request) => {
+                let token = progress_token_of(&request);
+                crate::cancel::begin_request(request.id.as_ref(), token, Some(out_tx.clone()));
+                let response = handle_request(&request, &mut session);
+                crate::cancel::end_request();
+                if out_tx.send(response_line(&response)).is_err() {
+                    break;
+                }
+            }
         }
-        let response = handle_request(&request, &mut session);
-        serde_json::to_writer(&mut writer, &response).map_err(HashlineError::Json)?;
-        writer.write_all(b"\n").map_err(HashlineError::Io)?;
-        writer.flush().map_err(HashlineError::Io)?;
     }
 
+    drop(out_tx);
+    let _ = writer.join();
     Ok(())
 }
 
@@ -2327,6 +2723,10 @@ mod tests {
             result["capabilities"]["resources"].is_object(),
             "initialize must advertise the resources capability: {result}"
         );
+        assert!(
+            result["capabilities"]["prompts"].is_object(),
+            "initialize must advertise the prompts capability: {result}"
+        );
     }
 
     // ---- MCP resources (issue #133) ---------------------------------------
@@ -2758,5 +3158,281 @@ mod tests {
         assert!(out.text.starts_with("OK"), "{}", out.text);
         assert!(!src.exists());
         assert_eq!(std::fs::read_to_string(&dst2).unwrap(), "a");
+    }
+
+    // ---- MCP cancellation, progress, prompts (issue #133) -----------
+
+    fn cancelled_notification(request_id: Value) -> JsonRpcRequest {
+        JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "notifications/cancelled".into(),
+            params: Some(json!({ "requestId": request_id })),
+            id: None,
+        }
+    }
+
+    fn ping_request(id: Value) -> JsonRpcRequest {
+        JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "ping".into(),
+            params: None,
+            id: Some(id),
+        }
+    }
+
+    fn big_temp_file(dir: &tempfile::TempDir, lines: usize) -> String {
+        let path = dir.path().join("big.txt");
+        let mut content = String::new();
+        for n in 1..=lines {
+            content.push_str(&format!("line {n}\n"));
+        }
+        std::fs::write(&path, content).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn cancelled_notification_is_recorded_and_consumed() {
+        let id = json!("mcp-cancel-recorded");
+        assert!(handle_notification(&cancelled_notification(id.clone())));
+        assert!(crate::cancel::is_request_cancelled(&id));
+        // A request with that id answers -32800 without executing...
+        let resp = handle_request(&ping_request(id.clone()), &mut Session::new());
+        assert!(resp.result.is_none(), "{resp:?}");
+        assert_eq!(resp.error.as_ref().unwrap().code, -32800);
+        // ...and the entry is consumed, so the id is free again.
+        let resp = handle_request(&ping_request(id), &mut Session::new());
+        assert!(resp.error.is_none(), "{resp:?}");
+        assert_eq!(resp.result.unwrap(), json!({}));
+    }
+
+    #[test]
+    fn cancelled_notification_without_request_id_is_ignored() {
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "notifications/cancelled".into(),
+            params: Some(json!({})),
+            id: None,
+        };
+        assert!(handle_notification(&req));
+        // Unknown notifications are ignored, not errors.
+        let other = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "notifications/initialized".into(),
+            params: None,
+            id: None,
+        };
+        assert!(!handle_notification(&other));
+        // The session still answers afterwards.
+        let resp = handle_request(
+            &ping_request(json!("mcp-cancel-ignored")),
+            &mut Session::new(),
+        );
+        assert!(resp.error.is_none(), "{resp:?}");
+    }
+
+    #[test]
+    fn cancelled_as_a_request_is_recorded_and_answered() {
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "notifications/cancelled".into(),
+            params: Some(json!({ "requestId": "mcp-cancel-as-request" })),
+            id: Some(json!(99)),
+        };
+        let resp = handle_request(&req, &mut Session::new());
+        assert!(resp.error.is_none(), "{resp:?}");
+        assert!(crate::cancel::is_request_cancelled(&json!(
+            "mcp-cancel-as-request"
+        )));
+        crate::cancel::clear_request(&json!("mcp-cancel-as-request"));
+    }
+
+    #[test]
+    fn progress_token_extracted_from_meta() {
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "tools/call".into(),
+            params: Some(json!({"_meta": {"progressToken": "tok-9"}})),
+            id: Some(json!(1)),
+        };
+        assert_eq!(progress_token_of(&req), Some(json!("tok-9")));
+        let no_meta = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "tools/call".into(),
+            params: Some(json!({})),
+            id: Some(json!(1)),
+        };
+        assert_eq!(progress_token_of(&no_meta), None);
+        // A non-string/number token is not honoured.
+        let bad = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "tools/call".into(),
+            params: Some(json!({"_meta": {"progressToken": true}})),
+            id: Some(json!(1)),
+        };
+        assert_eq!(progress_token_of(&bad), None);
+    }
+
+    #[test]
+    fn progress_token_emitted_during_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = big_temp_file(&dir, 9000);
+        let (tx, rx) = mpsc::channel::<String>();
+        let id = json!("mcp-progress-read");
+        crate::cancel::begin_request(Some(&id), Some(json!("tok-progress-1")), Some(tx));
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "read",
+                "arguments": {"file": file},
+                "_meta": {"progressToken": "tok-progress-1"},
+            })),
+            id: Some(id),
+        };
+        let resp = handle_request(&req, &mut Session::new());
+        crate::cancel::end_request();
+        assert!(resp.error.is_none(), "{resp:?}");
+        let mut notes: Vec<Value> = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            notes.push(serde_json::from_str(&line).unwrap());
+        }
+        // Checkpoints at 4096 and 8192, plus the final tick at 9000.
+        assert!(
+            notes.len() >= 3,
+            "{}",
+            serde_json::to_string(&notes).unwrap()
+        );
+        for note in &notes {
+            assert_eq!(note["method"], "notifications/progress");
+            assert_eq!(note["params"]["progressToken"], "tok-progress-1");
+        }
+        assert_eq!(notes.last().unwrap()["params"]["progress"], 9000);
+        assert_eq!(notes.last().unwrap()["params"]["total"], 9000);
+    }
+
+    #[test]
+    fn no_progress_without_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = big_temp_file(&dir, 9000);
+        let (tx, rx) = mpsc::channel::<String>();
+        let id = json!("mcp-progress-none");
+        crate::cancel::begin_request(Some(&id), None, Some(tx));
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "read",
+                "arguments": {"file": file},
+            })),
+            id: Some(id),
+        };
+        let resp = handle_request(&req, &mut Session::new());
+        crate::cancel::end_request();
+        assert!(resp.error.is_none(), "{resp:?}");
+        assert!(
+            rx.try_recv().is_err(),
+            "no token must mean no progress notification"
+        );
+    }
+
+    #[test]
+    fn cancelled_read_answers_32800_through_call_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = big_temp_file(&dir, 9000);
+        let id = json!("mcp-cancel-read");
+        crate::cancel::begin_request(Some(&id), None, None);
+        crate::cancel::cancel_request(&id);
+        let err = call_tool("read", &json!({"file": file})).unwrap_err();
+        assert_eq!(err.code, -32800, "{err:?}");
+        crate::cancel::end_request();
+        // The entry was consumed and the file is untouched.
+        assert!(!crate::cancel::is_request_cancelled(&id));
+    }
+
+    #[test]
+    fn prompts_list_advertises_three_prompts() {
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "prompts/list".into(),
+            params: None,
+            id: Some(json!(1)),
+        };
+        let resp = handle_request(&req, &mut Session::new());
+        assert!(resp.error.is_none(), "{resp:?}");
+        let prompts = resp.result.unwrap()["prompts"].as_array().unwrap().clone();
+        let names: Vec<&str> = prompts
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["edit-with-anchors", "multi-file-edit", "find-and-patch"]
+        );
+    }
+
+    #[test]
+    fn prompts_get_substitutes_arguments() {
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "prompts/get".into(),
+            params: Some(json!({
+                "name": "edit-with-anchors",
+                "arguments": {"file": "src/auth.rs", "goal": "rename foo to bar"},
+            })),
+            id: Some(json!(1)),
+        };
+        let resp = handle_request(&req, &mut Session::new());
+        assert!(resp.error.is_none(), "{resp:?}");
+        let text = resp.result.unwrap()["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.contains("src/auth.rs"), "{text}");
+        assert!(text.contains("rename foo to bar"), "{text}");
+        assert!(text.contains("read"), "{text}");
+        assert!(text.contains("N:hhhh"), "{text}");
+        // Optional arguments fall back to their default.
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "prompts/get".into(),
+            params: Some(json!({
+                "name": "edit-with-anchors",
+                "arguments": {"file": "src/auth.rs"},
+            })),
+            id: Some(json!(1)),
+        };
+        let resp = handle_request(&req, &mut Session::new());
+        let text = resp.result.unwrap()["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.contains("make the requested change"), "{text}");
+    }
+
+    #[test]
+    fn prompts_get_rejects_unknown_name_and_missing_argument() {
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "prompts/get".into(),
+            params: Some(json!({
+                "name": "no-such-prompt",
+                "arguments": {},
+            })),
+            id: Some(json!(1)),
+        };
+        let resp = handle_request(&req, &mut Session::new());
+        assert_eq!(resp.error.as_ref().unwrap().code, -32602);
+        // Missing required argument `file`.
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "prompts/get".into(),
+            params: Some(json!({
+                "name": "edit-with-anchors",
+                "arguments": {},
+            })),
+            id: Some(json!(1)),
+        };
+        let resp = handle_request(&req, &mut Session::new());
+        assert_eq!(resp.error.as_ref().unwrap().code, -32602);
     }
 }

@@ -9,6 +9,7 @@ pub mod anchor;
 pub mod apply;
 pub mod block;
 pub mod builtin_resolver;
+pub mod cancel;
 pub mod config;
 pub mod document;
 pub mod editor;

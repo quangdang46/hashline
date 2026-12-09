@@ -281,6 +281,15 @@ pub fn run<W: Write, E: Write>(
   files seen this session as hashline://file/<path> URIs; a resource
   read returns the same anchored listing as the read tool.
 
+  It also exposes prompts (prompts/list + prompts/get): three static
+  prompts (edit-with-anchors, multi-file-edit, find-and-patch) that
+  walk through read → patch with N:hhhh anchors. A client may cancel
+  a request with a notifications/cancelled notification; a streaming
+  patch or large read cancelled mid-flight aborts (-32800) and a
+  cancelled patch leaves the file unchanged (atomic write). Supply a
+  progressToken in params._meta to get notifications/progress for
+  long reads and streaming patches (not over HTTP).
+
   Configure in claude_desktop_config.json / .cursor/mcp.json:
     {
       "mcpServers": {
