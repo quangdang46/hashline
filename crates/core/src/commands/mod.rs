@@ -7,5 +7,6 @@ pub mod remove;
 pub mod rename;
 pub mod search;
 pub mod serve;
+pub mod stream_patch;
 pub mod update;
 pub mod write;
