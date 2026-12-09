@@ -15,6 +15,14 @@ Format: grouped by release tag (newest first). `Thanks` credits non-maintainer c
 ## [Unreleased]
 
 ### Added
+- **MCP `search` and `verify` tools** — the MCP server now exposes all 8 tools: `search` finds lines by substring/regex and returns their `N:hhhh` anchors without a full read; `verify` checks anchors are still fresh before patching and reports stale/missing as a failed result after the full report. Both share the CLI's pure core, so text/JSON shapes match the commands.
+- **`hashline stats <file> [--json]`** — cheap file facts (`line_count`, bytes, newline style, BOM, trailing newline) with no per-line hashing; the `tests/performance.rs` envelope for it (10k lines under 120ms) now has a command to measure.
+
+### Changed
+- **MCP `patch` returns fresh anchors by default** — `return_updated_anchors` now defaults to `true` in the MCP `patch` tool, so the next edit needs no extra `read`; pass `false` to get only changed rows. Dry-run never returns the listing, and the CLI `--emit-anchors` flag stays opt-in.
+- **`patch --json` `changed` rows use the `n` key** — `{type, n, hash, content}` (deleted rows `{type, n}`), unifying the line-number key across all JSON output (`read`/`search`/`verify`/`updated_anchors` already used `n`). The CONTRACT's stale `updated_anchors: [{line, hash, text}]` description is corrected to `[{n, hash, content}]`.
+
+### Added
 - **Structured JSON patch** — `hashline patch --input-format json` accepts a `{"operations": [...]}` document (swap / swap_range / delete / delete_range / insert / replace_block / delete_block / insert_block_after / insert_block_before) with 2- or 4-hex anchor hashes. It lowers to the same edits as the text DSL, so the applier, streaming fast-path, strict mode, and output are identical — only the front-end differs. The MCP `patch` tool takes the same operations array via an `operations` parameter (exactly one of `patch` / `operations`), and a new optional `request_id` parameter makes retries idempotent: repeating the same request_id with the same arguments returns the first result without re-applying, reusing it with different arguments is an error.
 
 ### Performance
