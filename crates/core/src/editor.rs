@@ -672,10 +672,10 @@ impl Editor {
         // a re-load would produce; `raw` is unused on this path.
         let fc = FileContent {
             path: path.to_path_buf(),
-            raw: String::new(),
+            raw: "".into(),
             trailing_newline: write_content.ends_with('\n'),
             hash: hash::compute_file_hash(&write_content),
-            normalized: write_content,
+            normalized: write_content.into(),
             bom: String::new(),
             newline: crate::document::NewlineStyle::Lf,
         };
