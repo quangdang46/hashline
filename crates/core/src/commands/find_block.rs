@@ -198,7 +198,9 @@ fn resolve_find_anchor(
                 {
                     if let Ok(short) = u8::from_str_radix(digits, 16) {
                         return crate::anchor::resolve_with_entries(
-                            &crate::anchor::Anchor::Hash { short },
+                            &crate::anchor::Anchor::Hash {
+                                short: crate::hash::AnchorHash::v1(short),
+                            },
                             entries,
                             fc,
                         );
