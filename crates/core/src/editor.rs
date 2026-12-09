@@ -228,7 +228,7 @@ impl Editor {
             })
             .map(|(i, entry)| LineWithHash {
                 n: i + 1,
-                hash: hash::format_short_hash(entry.short_hash),
+                hash: hash::format_short_hash16(entry.short_hash16),
                 content: entry.content.clone(),
             })
             .collect();
@@ -690,7 +690,7 @@ impl Editor {
             })
             .map(|(i, entry)| LineWithHash {
                 n: i + 1,
-                hash: hash::format_short_hash(entry.short_hash),
+                hash: hash::format_short_hash16(entry.short_hash16),
                 content: entry.content.clone(),
             })
             .collect();
@@ -741,7 +741,7 @@ impl Editor {
             .enumerate()
             .map(|(i, entry)| LineWithHash {
                 n: start + i + 1,
-                hash: hash::format_short_hash(entry.short_hash),
+                hash: hash::format_short_hash16(entry.short_hash16),
                 content: entry.content.clone(),
             })
             .collect();
