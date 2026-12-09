@@ -41,11 +41,7 @@ pub fn run<W: Write, E: Write>(
             break;
         };
         if matcher.is_match(content) {
-            matches.push((
-                line_no,
-                content,
-                short_hash_value_indexed(content, line_no),
-            ));
+            matches.push((line_no, content, short_hash_value_indexed(content, line_no)));
             if matches.len() >= limit {
                 break;
             }
@@ -135,7 +131,14 @@ mod tests {
     use super::run;
     use crate::context::{CommandContext, OutputMode};
 
-    fn search(content: &str, pattern: &str, regex: bool, ignore_case: bool, limit: Option<usize>, json: bool) -> String {
+    fn search(
+        content: &str,
+        pattern: &str,
+        regex: bool,
+        ignore_case: bool,
+        limit: Option<usize>,
+        json: bool,
+    ) -> String {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
         std::fs::write(&path, content).unwrap();
@@ -156,7 +159,14 @@ mod tests {
 
     #[test]
     fn substring_returns_anchors_for_matches_only() {
-        let out = search("alpha\nbeta\ngamma\nbeta two\n", "beta", false, false, None, false);
+        let out = search(
+            "alpha\nbeta\ngamma\nbeta two\n",
+            "beta",
+            false,
+            false,
+            None,
+            false,
+        );
         assert!(out.starts_with("OK "), "{out}");
         assert!(out.contains("matches=2"), "{out}");
         assert!(out.contains("2:"), "{out}");
@@ -170,7 +180,14 @@ mod tests {
     fn regex_and_case_insensitive_match() {
         let out = search("Foo bar\nbaz\nFOO\n", "foo", false, true, None, false);
         assert!(out.contains("matches=2"), "{out}");
-        let out = search("let x = 1;\nlet y = 2;\nconst z = 3;\n", r"let \w+ = \d", true, false, None, false);
+        let out = search(
+            "let x = 1;\nlet y = 2;\nconst z = 3;\n",
+            r"let \w+ = \d",
+            true,
+            false,
+            None,
+            false,
+        );
         assert!(out.contains("matches=2"), "{out}");
     }
 
@@ -216,6 +233,9 @@ mod tests {
         let mut stderr = Vec::new();
         let mut ctx = CommandContext::new(&mut stdout, &mut stderr, OutputMode::Compact);
         let err = run(&mut ctx, cmd).unwrap_err();
-        assert!(matches!(err, crate::error::HashlineError::InvalidPattern { .. }), "{err}");
+        assert!(
+            matches!(err, crate::error::HashlineError::InvalidPattern { .. }),
+            "{err}"
+        );
     }
 }
