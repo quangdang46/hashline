@@ -35,7 +35,7 @@ pub fn run<W: Write, E: Write>(
     // Collect only the matches (borrowed slices + 1-byte hashes) —
     // the header needs the count before the rows, and a capped
     // `--limit` bounds this to O(limit).
-    let mut matches: Vec<(usize, &str, u8)> = Vec::new();
+    let mut matches: Vec<(usize, &str, u16)> = Vec::new();
     for line_no in 1..=total {
         let Some(content) = raw_lines.get(line_no - 1) else {
             break;
