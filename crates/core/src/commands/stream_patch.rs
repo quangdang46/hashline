@@ -13,7 +13,8 @@
 //! the file), contiguous `DEL` ranges, `INS` at one anchor each, even
 //! inserts anchored inside a swapped/deleted range — plus block
 //! operations (`SWAP.BLK` / `DEL.BLK` / `INS.BLK.*`) whose span
-//! resolves unambiguously — on a large file is copied line-by-line from
+//! resolves unambiguously, and `CUT`/`PUT` moves that pass the
+//! changeset-parity gates — on a large file is copied line-by-line from
 //! the loaded text straight into an atomic temp file in a single pass,
 //! hashing only the anchor line(s) it validates and the
 //! replacement/inserted lines it emits. The result file hash is
@@ -31,7 +32,11 @@
 //! delete), ordered by gap then patch order within a gap.
 //!
 //! Eligibility is deliberately narrow and every doubt falls back to the
-//! normal path (`None`): `CUT`/`PUT`, block ops whose span cannot be
+//! normal path (`None`): `CUT`/`PUT` moves the parity gates reject (a
+//! paste inside its own cut, a cut longer than the run of lines it
+//! jumps over, pasted lines that occur anywhere else in the file or in
+//! another op's inserted text, a missing register, a paste before its
+//! cut), block ops whose span cannot be
 //! resolved (or that overlap another op's span, or that an insert
 //! anchors inside of), overlapping ranges, a `DEL.BLK` whose trailing
 //! blank is covered by another op's range, small files (below
@@ -85,7 +90,12 @@
 //! inserted content is byte-identical to a nearby deleted line, the
 //! normal path's LCS diff may align them as equal and report fewer
 //! changes, while this path reports the delete + insert it was asked
-//! for. The file bytes are identical either way. Block swaps hit this
+//! for. The file bytes are identical either way. `CUT`/`PUT` moves do
+//! not share this divergence: the parity gates in
+//! [`classify_stream_ops`] fall back whenever the pasted lines occur
+//! anywhere else in the file or in another op's inserted text, so a
+//! streamed move's changeset is the LCS's — a move the LCS would
+//! attribute differently never streams. Block swaps hit this
 //! more often than line swaps — a replacement function usually restates
 //! the `fn … {` header and the `}` closer, which the LCS aligns as
 //! unchanged while this path pairs them front-to-front as `modified` —
@@ -93,7 +103,7 @@
 //! to the LCS rows.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -457,19 +467,277 @@ fn classify_block_group(
     }
 }
 
-/// Recognise a batch of simple and block operations in `edits`, or
-/// `None` to fall back to the normal path. Edits are grouped by
-/// patch-text line number (one high-level operation per line), each
-/// group classified on its own, then the ops are sorted into file
-/// order by gap — the patch may list them in any order, since every
-/// target refers to the pre-edit file. Block groups resolve their span
-/// first (see [`resolve_block_spans`]); overlapping ranges are
-/// rejected, and inserts anchored inside a swapped/deleted range are
-/// accepted: the gap model places them after the range's replacement
-/// (or at the deletion point), exactly like the normal path's rebuild.
-/// `lines` are the file's normalized lines (phantom trailing entry
-/// included) for boundary-echo repair of line swaps; `total` is the
-/// visible line count.
+/// One `CUT`'s capture: the original lines it cut, plus the range
+/// they came from. The lines borrow the pre-edit snapshot (`lines`),
+/// so a `PUT` always pastes the original text — even when an earlier
+/// op already rewrote the range (the normal path captures from the
+/// same snapshot; a `SWAP`ed line still pastes its original text).
+struct CutCapture<'a> {
+    texts: Vec<&'a str>,
+    start: usize,
+    end: usize,
+}
+
+/// Per-patch clipboard for `CUT`/`PUT`, threaded through
+/// classification in patch order: a `PUT` reads exactly what an
+/// earlier `CUT` in the same patch captured — never a later one,
+/// never another patch's. A second `CUT` into the same register
+/// overwrites the first, exactly like the normal path's clipboard.
+#[derive(Default)]
+struct CutClipboard<'a> {
+    named: HashMap<&'a str, CutCapture<'a>>,
+    anon: Option<CutCapture<'a>>,
+}
+
+/// One streamed `PUT`, kept for the changeset-parity gates that run
+/// after every group is classified: the pasted lines, the gap they
+/// land in, and the `CUT` they came from. `gap` is the gap index the
+/// paste lands in (0 is the file head, `N - 1` for `PUT … <N`).
+struct PutInfo<'a> {
+    texts: Vec<&'a str>,
+    gap: usize,
+    cut_start: usize,
+    cut_end: usize,
+}
+
+/// True when a group is exactly one `CUT` edit. A group mixing a
+/// `CUT` with anything else cannot come from the parser (one op per
+/// patch-text line) and is unclassifiable.
+fn cut_group<'a>(g: &'a [&'a Edit]) -> Option<&'a Edit> {
+    match g {
+        [e @ Edit::Cut { .. }] => Some(e),
+        _ => None,
+    }
+}
+
+/// True when a group is exactly one `PUT` edit.
+fn paste_group<'a>(g: &'a [&'a Edit]) -> Option<&'a Edit> {
+    match g {
+        [e @ Edit::Paste { .. }] => Some(e),
+        _ => None,
+    }
+}
+
+/// True when an insert anchors inside a block span: a block swap's
+/// replacement routinely restates the span's boundary lines, so the
+/// segment model would misclassify the inside insert (as `modified`
+/// instead of `inserted`) where the normal path's LCS aligns the
+/// restated lines as unchanged. Line-range inserts stream (their
+/// changeset matches except for the documented byte-identical
+/// divergence). Block inserts (`INS.BLK.*`) are classified by
+/// [`classify_block_group`] and never reach here.
+fn insert_inside_block_span(op: &StreamOp, block_spans: &[(usize, usize)]) -> bool {
+    match op.insert_anchor() {
+        Some(anchor) => block_spans
+            .iter()
+            .any(|(s, e)| anchor >= *s && anchor <= *e),
+        None => false,
+    }
+}
+
+/// Lower one `CUT` group to a range `Delete` and capture its lines
+/// on the clipboard, or `None` to fall back. The capture is the
+/// ORIGINAL lines from the pre-edit snapshot, exactly like the normal
+/// path — the parser drops a `CUT` end hash, so only the start
+/// anchor's hash is carried (`expected_first`). The normal path
+/// skips already-deleted members of the range, but the stream path
+/// never has to reproduce that: overlapping ranges are rejected by
+/// the overlap check at the end of [`classify_stream_ops`], so a
+/// `CUT` overlapping another op's range always falls back. A range
+/// the snapshot cannot supply (shape-only classification with no
+/// lines) also falls back.
+fn classify_cut<'a>(
+    edit: &Edit,
+    lines: &[&'a str],
+    clipboard: &mut CutClipboard<'a>,
+) -> Option<StreamOp> {
+    let Edit::Cut {
+        anchor,
+        end,
+        register,
+        expected_hash,
+        ..
+    } = edit
+    else {
+        return None;
+    };
+    let start = anchor.line;
+    let end_line = end.line;
+    if start < 1 || end_line < start {
+        return None;
+    }
+    let texts: Vec<&str> = (start..=end_line)
+        .map(|line| lines.get(line - 1).copied())
+        .collect::<Option<Vec<_>>>()?;
+    let capture = CutCapture {
+        texts,
+        start,
+        end: end_line,
+    };
+    match register {
+        Some(name) => {
+            clipboard.named.insert(name.as_str(), capture);
+        }
+        None => clipboard.anon = Some(capture),
+    }
+    Some(StreamOp::Delete {
+        start,
+        end: end_line,
+        expected_first: *expected_hash,
+        expected_last: None,
+    })
+}
+
+/// Lower one `PUT` group to an insert of the lines an earlier `CUT`
+/// in the same patch captured, or `None` to fall back: the register
+/// was never captured (the normal path raises
+/// `ClipboardMissingRegister` / `ClipboardEmptyAnon` there), the
+/// capture is empty (the normal path skips an empty paste, but as an
+/// op it would still bridge segments in [`changeset_for`] and change
+/// the pairing — so the normal path owns the no-op), or the cursor
+/// is not "before a line" / file head (the normal path raises
+/// `InvalidAnchor` for those).
+fn classify_paste<'a>(
+    edit: &Edit,
+    clipboard: &'a CutClipboard<'a>,
+) -> Option<(StreamOp, PutInfo<'a>)> {
+    let Edit::Paste {
+        cursor, register, ..
+    } = edit
+    else {
+        return None;
+    };
+    let capture = match register {
+        Some(name) => clipboard.named.get(name.as_str()),
+        None => clipboard.anon.as_ref(),
+    }?;
+    if capture.texts.is_empty() {
+        return None;
+    }
+    let texts: Vec<String> = capture.texts.iter().map(|s| s.to_string()).collect();
+    let (op, gap) = match cursor {
+        Cursor::BeforeAnchor(a) => (
+            StreamOp::InsertBefore {
+                line: a.line,
+                expected: None,
+                texts,
+            },
+            a.line.saturating_sub(1),
+        ),
+        Cursor::Bof => (StreamOp::InsertBof { texts }, 0),
+        _ => return None,
+    };
+    let info = PutInfo {
+        texts: capture.texts.clone(),
+        gap,
+        cut_start: capture.start,
+        cut_end: capture.end,
+    };
+    Some((op, info))
+}
+
+/// Changeset-parity gates for streamed `CUT`/`PUT` pairs. The bytes
+/// are right for any move — the writer just deletes a range and
+/// inserts the captured lines elsewhere — but the reported changeset
+/// must also match the normal path's LCS diff, and the LCS aligns a
+/// moved block only when the move is unambiguous:
+///
+/// * the paste must land outside the cut's own span: pasting inside
+///   it is a net identity (the LCS reports nothing) while the segment
+///   model would report the delete + insert;
+/// * the cut must be shorter than the run of lines it jumps over
+///   (`k < d`): when the cut is longer, the LCS aligns the cut block
+///   as equal and reports the jumped-over lines as moved instead, and
+///   when the lengths tie the LCS tie-break decides — either way the
+///   segment model and the LCS disagree;
+/// * the pasted lines must occur nowhere else in the file: a pasted
+///   line byte-identical to any other line lets the LCS align the
+///   paste with that line and report a different line as deleted (or
+///   a different line number as inserted) — the same divergence the
+///   plain-op path documents for duplicate content, but here it is
+///   gated instead of accepted, because a move's whole point is
+///   which lines moved. (This subsumes the two narrower checks: the
+///   jumped-over gap lines are file lines, and lines deleted by
+///   another op are file lines too, so either overlap fails here.)
+/// * the pasted lines must not duplicate text another op inserts:
+///   the LCS would align the two copies arbitrarily and the pairing
+///   would differ. This also covers pasting one register twice.
+///
+/// `ops` are the classified ops (pre-sort); `lines` are the file's
+/// normalized lines. Only the first `total` entries of `lines` are
+/// real lines — the phantom trailing entry (when the file ends with
+/// a newline) is not a line and must not count as a duplicate.
+fn check_cut_put_parity(puts: &[PutInfo], ops: &[StreamOp], lines: &[&str], total: usize) -> bool {
+    // Occurrences of each distinct line in the file, for the
+    // uniqueness gate below.
+    let mut file_counts: HashMap<&str, usize> = HashMap::new();
+    for line in lines.iter().take(total).copied() {
+        *file_counts.entry(line).or_insert(0) += 1;
+    }
+    // Occurrences of each distinct inserted text across all ops, for
+    // the cross-op duplication gate below.
+    let mut inserted_counts: HashMap<&str, usize> = HashMap::new();
+    for op in ops {
+        for text in op.inserted_texts() {
+            *inserted_counts.entry(text.as_str()).or_insert(0) += 1;
+        }
+    }
+    for put in puts {
+        let k = put.cut_end - put.cut_start + 1;
+        // (a) Paste outside the cut's own span.
+        if put.gap >= put.cut_start - 1 && put.gap <= put.cut_end {
+            return false;
+        }
+        // (b) Cut shorter than the jumped-over run.
+        let d = if put.gap > put.cut_end {
+            put.gap - put.cut_end
+        } else {
+            (put.cut_start - 1) - put.gap
+        };
+        if k >= d {
+            return false;
+        }
+        // (g) + (h): every pasted line occurs in the file only inside
+        // its own cut, and no other op inserts the same text. Count
+        // per distinct string so a cut that repeats a line internally
+        // still streams.
+        let mut own: HashMap<&str, usize> = HashMap::new();
+        for text in put.texts.iter().copied() {
+            *own.entry(text).or_insert(0) += 1;
+        }
+        for (&text, &count) in own.iter() {
+            if file_counts.get(text).copied().unwrap_or(0) != count {
+                return false;
+            }
+            if inserted_counts.get(text).copied().unwrap_or(0) != count {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Recognise a batch of simple, block, and cut/paste operations in
+/// `edits`, or `None` to fall back to the normal path. Edits are
+/// grouped by patch-text line number (one high-level operation per
+/// line), each group classified on its own, then the ops are sorted
+/// into file order by gap — the patch may list them in any order,
+/// since every target refers to the pre-edit file. Block groups
+/// resolve their span first (see [`resolve_block_spans`]); overlapping
+/// ranges are rejected, and inserts anchored inside a swapped/deleted
+/// range are accepted: the gap model places them after the range's
+/// replacement (or at the deletion point), exactly like the normal
+/// path's rebuild. A `CUT` lowers to a range delete that also captures
+/// the original lines on a per-patch clipboard, and a `PUT` lowers to
+/// an insert of the lines an earlier `CUT` captured — the clipboard is
+/// threaded through the groups in patch order, so a `PUT` never reads
+/// a later `CUT` or another patch's capture. After classification the
+/// parity gates in [`check_cut_put_parity`] reject any move the normal
+/// path's LCS would report differently, so a streamed move's bytes and
+/// changeset both match the normal path. `lines` are the file's
+/// normalized lines (phantom trailing entry included) for
+/// boundary-echo repair of line swaps and for the `CUT` captures;
+/// `total` is the visible line count.
 ///
 /// Returns the ops plus any boundary-echo warnings collected while
 /// classifying swaps. The caller emits those warnings only once the
@@ -510,6 +778,11 @@ fn classify_stream_ops(
     let block_spans: Vec<(usize, usize)> = spans.iter().filter_map(|s| *s).collect();
     let mut ops = Vec::with_capacity(groups.len());
     let mut warnings = Vec::new();
+    // Per-patch clipboard for `CUT`/`PUT`, threaded through the
+    // groups in patch order (see [`CutClipboard`]), plus one record
+    // per streamed `PUT` for the parity gates below.
+    let mut clipboard = CutClipboard::default();
+    let mut puts: Vec<PutInfo> = Vec::new();
     for (gi, g) in groups.iter().enumerate() {
         if let Some(span) = spans[gi] {
             let (op, mut w) = classify_block_group(g[0], span, block_entries)?;
@@ -519,27 +792,32 @@ fn classify_stream_ops(
             if g.iter().any(|e| matches!(e, Edit::Block { .. })) {
                 return None;
             }
-            let (op, mut w) = classify_group(g, lines)?;
-            // A line insert anchored inside a block span still falls
-            // back: a block swap's replacement routinely restates the
-            // span's boundary lines, so the segment model would
-            // misclassify the inside insert (as `modified` instead of
-            // `inserted`) where the normal path's LCS aligns the
-            // restated lines as unchanged. Line-range inserts stream
-            // (their changeset matches except for the documented
-            // byte-identical divergence). Block inserts (`INS.BLK.*`)
-            // are classified in the branch above and never reach here.
-            if let Some(anchor) = op.insert_anchor() {
-                if block_spans
-                    .iter()
-                    .any(|(s, e)| anchor >= *s && anchor <= *e)
-                {
+            if let Some(cut) = cut_group(g) {
+                // `CUT` lowers to a range delete; the capture goes on
+                // the clipboard for a later `PUT` in the same patch.
+                ops.push(classify_cut(cut, lines, &mut clipboard)?);
+            } else if let Some(paste) = paste_group(g) {
+                let (op, info) = classify_paste(paste, &clipboard)?;
+                if insert_inside_block_span(&op, &block_spans) {
                     return None;
                 }
+                puts.push(info);
+                ops.push(op);
+            } else {
+                let (op, mut w) = classify_group(g, lines)?;
+                if insert_inside_block_span(&op, &block_spans) {
+                    return None;
+                }
+                warnings.append(&mut w);
+                ops.push(op);
             }
-            warnings.append(&mut w);
-            ops.push(op);
         }
+    }
+    // Changeset-parity gates for every streamed `PUT`: a move the
+    // normal path's LCS would report differently must fall back —
+    // never guess (see [`check_cut_put_parity`]).
+    if !puts.is_empty() && !check_cut_put_parity(&puts, &ops, lines, total) {
+        return None;
     }
     ops.sort_by_key(|op| op.sort_key(total));
     let mut ranges: Vec<(usize, usize)> = ops.iter().filter_map(|op| op.range()).collect();
@@ -558,9 +836,12 @@ fn classify_stream_ops(
 /// `Delete` per consumed line — any number of replacement lines (the
 /// writer handles range replacement for line swaps exactly as it does
 /// for block swaps); a `DEL` range to `Delete`s only; an `INS` to
-/// `Insert`s only — anything else (`CUT`/`PUT`) is not streamable
-/// here. Block edits never reach this function: they are classified
-/// separately by [`classify_block_group`].
+/// `Insert`s only — anything else is not streamable here. `CUT`/`PUT`
+/// groups never reach this function: the caller classifies them with
+/// the clipboard (see [`classify_cut`] / [`classify_paste`]); the
+/// catch-all below still rejects them defensively. Block edits never
+/// reach this function: they are classified separately by
+/// [`classify_block_group`].
 ///
 /// Returns the op plus any boundary-echo warnings collected while
 /// classifying a `SWAP` (the normal path emits the same repair notes
@@ -2481,10 +2762,413 @@ mod tests {
 
     #[test]
     fn stream_block_cut_falls_back() {
+        // A `CUT` overlapping the block span still falls back: the
+        // normal path errors there when the block op comes first in
+        // patch order (already-deleted) and skips the delete when it
+        // comes second, so neither outcome may be guessed. (A `CUT`
+        // that merely sits next to a block span streams — see the
+        // `stream_cut_put_*` tests below.)
         let content = block_content();
         let (taken, after) = try_stream_on_file(
             &content,
-            "SWAP.BLK 101:\n+fn alpha2() {\n+}\nCUT 120..121",
+            "SWAP.BLK 101:\n+fn alpha2() {\n+}\nCUT 103..104",
+            "a.rs",
+            false,
+            false,
+            false,
+        );
+        assert!(!taken);
+        assert_eq!(after, content);
+    }
+
+    // ---- New in this PR: CUT/PUT streaming ----
+
+    #[test]
+    fn stream_cut_without_put_streams() {
+        // A `CUT` with no `PUT` is a plain range delete.
+        let content = big_content(150);
+        let patch_text = "CUT 100..102";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 147);
+        assert_eq!(lines[99], "line 103");
+        assert_eq!(cs.edits_applied, 1);
+        assert_eq!(cs.deleted, vec![100, 101, 102]);
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_cut_put_move_down_streams() {
+        let content = big_content(150);
+        let patch_text = "CUT 100..102 @m\nPUT @m <110";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 150);
+        assert_eq!(lines[99], "line 103");
+        assert_eq!(lines[106], "line 100");
+        assert_eq!(lines[107], "line 101");
+        assert_eq!(lines[108], "line 102");
+        assert_eq!(lines[109], "line 110");
+        assert_eq!(cs.edits_applied, 2);
+        assert_eq!(cs.deleted, vec![100, 101, 102]);
+        assert_eq!(cs.inserted.len(), 3);
+        assert_eq!(cs.inserted[0].line, 107);
+        assert_eq!(cs.inserted[0].content, "line 100");
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_cut_put_move_up_streams() {
+        let content = big_content(150);
+        let patch_text = "CUT 100..102 @m\nPUT @m <50";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 150);
+        assert_eq!(lines[49], "line 100");
+        assert_eq!(lines[52], "line 50");
+        assert_eq!(lines[102], "line 103");
+        assert_eq!(cs.deleted, vec![100, 101, 102]);
+        assert_eq!(cs.inserted.len(), 3);
+        assert_eq!(cs.inserted[0].line, 50);
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_cut_put_to_head_streams() {
+        // A bare `PUT` pastes at the file head (gap 0).
+        let content = big_content(150);
+        let patch_text = "CUT 100..102 @m\nPUT @m";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 150);
+        assert_eq!(lines[0], "line 100");
+        assert_eq!(lines[3], "line 1");
+        assert_eq!(cs.deleted, vec![100, 101, 102]);
+        assert_eq!(cs.inserted[0].line, 1);
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_cut_put_anonymous_register_streams() {
+        // No `@name` on either side: the anonymous register.
+        let content = big_content(150);
+        let patch_text = "CUT 100..102\nPUT <110";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines[106], "line 100");
+        assert_eq!(lines[109], "line 110");
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_cut_put_with_hash_streams() {
+        // The `CUT` start-anchor hash is verified exactly, like `DEL`.
+        let content = big_content(150);
+        let hash = hh16("line 100", 100);
+        let patch_text = format!("CUT 100:{hash}..102 @m\nPUT @m <110");
+        let (after, _, _dir, cs) = stream_patch(&content, &patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines[106], "line 100");
+        let (normal_after, normal_cs) = normal_apply(&content, &patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_cut_put_crlf_streams() {
+        let content = big_content(150).replace('\n', "\r\n");
+        let patch_text = "CUT 100..102 @m\nPUT @m <110";
+        let (after, path, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        // The oracle runs on the normalized (LF) content: `normal_apply`
+        // builds its lines from the raw text, so it is only a valid
+        // oracle on LF, BOM-free input.
+        let (expected_lf, normal_cs) = normal_apply(&big_content(150), patch_text, "a.txt");
+        let expected = crate::normalize::restore_line_endings(
+            &expected_lf,
+            crate::normalize::LineEnding::Crlf,
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            expected.as_bytes(),
+            "stream CUT/PUT CRLF bytes != normal-path CRLF bytes"
+        );
+        assert!(after.ends_with("\r\n"));
+        let fc = FileContent::load(&path).unwrap();
+        assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_cut_put_dry_run_matches_normal() {
+        let content = big_content(150);
+        let patch_text = "CUT 100..102 @m\nPUT @m <110";
+        let rows = stream_dry_run(&content, patch_text, "a.txt");
+        assert!(rows.is_some(), "expected dry-run fast-path to be taken");
+        assert_eq!(
+            rows.unwrap(),
+            normal_dry_run(&content, patch_text, "a.txt"),
+            "stream dry-run diff != normal-path dry-run diff"
+        );
+    }
+
+    #[test]
+    fn stream_cut_put_emit_anchors_matches_normal() {
+        // The fresh anchor listing must match too, not just the bytes.
+        let content = big_content(150);
+        let patch_text = "CUT 100..102 @m\nPUT @m <110";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, true);
+        let (normal_after, normal_cs) = normal_apply_anchors(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_cut_put_combined_with_swap_streams() {
+        // A move plus an unrelated `SWAP` elsewhere in the same patch.
+        let content = big_content(150);
+        let patch_text = "SWAP 50:\n+repl 50\nCUT 100..102 @m\nPUT @m <110";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines[49], "repl 50");
+        assert_eq!(lines[106], "line 100");
+        assert_eq!(cs.modified.len(), 1);
+        assert_eq!(cs.modified[0].line, 50);
+        assert_eq!(cs.deleted, vec![100, 101, 102]);
+        assert_eq!(cs.inserted[0].line, 107);
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_cut_put_into_deleted_range_streams() {
+        // The paste lands inside another op's delete range: the gap
+        // model puts it at the deletion point, and both paths pair
+        // the delete + insert runs front-to-front as `modified`.
+        let content = big_content(150);
+        let patch_text = "DEL 120..122\nCUT 100..102 @m\nPUT @m <121";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 147);
+        assert_eq!(lines[116], "line 100");
+        assert_eq!(lines[119], "line 123");
+        assert_eq!(cs.deleted, vec![100, 101, 102]);
+        assert_eq!(cs.modified.len(), 3);
+        assert_eq!(cs.modified[0].line, 117);
+        assert_eq!(cs.modified[0].content, "line 100");
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_cut_put_into_other_cut_range_streams() {
+        // The paste lands inside a *different* `CUT`'s range: the
+        // pasted lines take the deleted range's place, paired
+        // front-to-front with the second cut's deleted lines.
+        let content = big_content(150);
+        let patch_text = "CUT 100..102 @a\nPUT @a <107\nCUT 105..108 @b";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 146);
+        assert_eq!(lines[99], "line 103");
+        assert_eq!(lines[101], "line 100");
+        assert_eq!(lines[104], "line 109");
+        assert_eq!(cs.deleted, vec![100, 101, 102, 108]);
+        assert_eq!(cs.modified.len(), 3);
+        assert_eq!(cs.modified[0].line, 102);
+        assert_eq!(cs.modified[0].content, "line 100");
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_cut_put_long_jump_falls_back() {
+        // k = 11 cut lines, d = 4 jumped-over lines: k > d, so the LCS
+        // aligns the cut block as equal and reports the jumped-over
+        // lines as moved instead — the segment model disagrees.
+        let content = big_content(150);
+        let (taken, after) = try_stream_on(
+            &content,
+            "CUT 100..110 @m\nPUT @m <115",
+            false,
+            false,
+            false,
+        );
+        assert!(!taken);
+        assert_eq!(after, content);
+    }
+
+    #[test]
+    fn stream_cut_put_equal_jump_falls_back() {
+        // k = 3, d = 3: a tie the LCS tie-break decides, so fall back
+        // rather than guess which way it goes.
+        let content = big_content(150);
+        let (taken, after) = try_stream_on(
+            &content,
+            "CUT 100..102 @m\nPUT @m <106",
+            false,
+            false,
+            false,
+        );
+        assert!(!taken);
+        assert_eq!(after, content);
+    }
+
+    #[test]
+    fn stream_cut_put_inside_own_range_falls_back() {
+        // Pasting inside the cut's own span is a net identity (the
+        // LCS reports nothing) — both strictly inside it and at either
+        // edge (immediately before / after the cut range).
+        let content = big_content(150);
+        for patch_text in [
+            "CUT 100..102 @m\nPUT @m <101",
+            "CUT 100..102 @m\nPUT @m <100",
+            "CUT 100..102 @m\nPUT @m <103",
+        ] {
+            let (taken, after) = try_stream_on(&content, patch_text, false, false, false);
+            assert!(!taken, "expected fallback for {patch_text}");
+            assert_eq!(after, content);
+        }
+    }
+
+    #[test]
+    fn stream_cut_put_shared_content_falls_back() {
+        // The cut block's "line 101" also occurs at line 105, inside
+        // the jumped-over gap: the LCS could align the paste with
+        // that line and report a different line as deleted.
+        let mut lines: Vec<String> = (1..=150).map(|i| format!("line {i}")).collect();
+        lines[104] = "line 101".to_string();
+        let content = lines.join("\n") + "\n";
+        let (taken, after) = try_stream_on(
+            &content,
+            "CUT 100..102 @m\nPUT @m <110",
+            false,
+            false,
+            false,
+        );
+        assert!(!taken);
+        assert_eq!(after, content);
+    }
+
+    #[test]
+    fn stream_cut_put_double_paste_falls_back() {
+        // One register pasted twice: the two pastes are byte-identical
+        // copies, so the LCS aligns them arbitrarily.
+        let content = big_content(150);
+        let (taken, after) = try_stream_on(
+            &content,
+            "CUT 100 @m\nPUT @m <110\nPUT @m <120",
+            false,
+            false,
+            false,
+        );
+        assert!(!taken);
+        assert_eq!(after, content);
+    }
+
+    #[test]
+    fn stream_cut_put_missing_register_falls_back() {
+        // No `CUT` at all: the normal path raises
+        // `ClipboardMissingRegister`; the stream never guesses.
+        let content = big_content(150);
+        let (taken, after) = try_stream_on(&content, "PUT @nope <5", false, false, false);
+        assert!(!taken);
+        assert_eq!(after, content);
+    }
+
+    #[test]
+    fn stream_cut_put_before_cut_falls_back() {
+        // A `PUT` before its `CUT` in patch order reads an empty
+        // clipboard; the normal path raises there too.
+        let content = big_content(150);
+        let (taken, after) = try_stream_on(&content, "PUT @m <5\nCUT 100 @m", false, false, false);
+        assert!(!taken);
+        assert_eq!(after, content);
+    }
+
+    #[test]
+    fn stream_cut_put_stale_hash_falls_back() {
+        // Wrong start-anchor hash on the `CUT`: the normal path owns
+        // the `StaleAnchor` error.
+        let content = big_content(150);
+        let real = crate::hash::short_hash_value16_indexed("line 100", 100);
+        let wrong = crate::hash::format_short_hash16(real ^ 0x5555);
+        let patch_text = format!("CUT 100:{wrong}..102 @m\nPUT @m <110");
+        let (taken, after) = try_stream_on(&content, &patch_text, false, false, false);
+        assert!(!taken);
+        assert_eq!(after, content);
+    }
+
+    #[test]
+    fn stream_cut_put_out_of_range_falls_back() {
+        let content = big_content(150);
+        let (taken, after) = try_stream_on(
+            &content,
+            "CUT 100..102 @m\nPUT @m <999",
+            false,
+            false,
+            false,
+        );
+        assert!(!taken);
+        assert_eq!(after, content);
+    }
+
+    #[test]
+    fn stream_cut_put_overlapping_cut_falls_back() {
+        // Overlapping `CUT` ranges: the normal path's second cut
+        // captures lines the first already deleted, which the stream
+        // never reproduces.
+        let content = big_content(150);
+        let (taken, after) = try_stream_on(
+            &content,
+            "CUT 100..105 @a\nCUT 103..106 @b",
+            false,
+            false,
+            false,
+        );
+        assert!(!taken);
+        assert_eq!(after, content);
+    }
+
+    #[test]
+    fn stream_cut_after_swap_falls_back() {
+        // Mirrors the normal path's `p9_cut_after_swap_*` behaviour:
+        // a `CUT` of a `SWAP`ed line captures the ORIGINAL line and
+        // the delete is a no-op for it. The stream never reproduces
+        // skip-already-deleted — overlapping ranges fall back.
+        let content = big_content(150);
+        let (taken, after) = try_stream_on(
+            &content,
+            "SWAP 100:\n+repl\nCUT 100..101 @m\nPUT @m <110",
+            false,
+            false,
+            false,
+        );
+        assert!(!taken);
+        assert_eq!(after, content);
+    }
+
+    #[test]
+    fn stream_cut_put_blank_line_falls_back() {
+        // The cut line is blank, and the file has two more blank lines
+        // (113, 118): the pasted blank is indistinguishable from them,
+        // so the LCS could attribute the move to any blank line.
+        let content = block_content();
+        let (taken, after) = try_stream_on_file(
+            &content,
+            "CUT 106 @m\nPUT @m <110",
             "a.rs",
             false,
             false,
