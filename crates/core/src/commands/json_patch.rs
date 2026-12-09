@@ -498,8 +498,7 @@ mod tests {
         let de_norm: Vec<Edit> = de.iter().map(normalize_line_num).collect();
         assert_eq!(je_norm, de_norm, "JSON {json} vs DSL {dsl}");
         // JSON line numbers are the 1-based operation positions.
-        let mut next = 1usize;
-        for e in &je {
+        for (pos, e) in je.iter().enumerate() {
             let ln = match e {
                 Edit::Insert { line_num, .. }
                 | Edit::Delete { line_num, .. }
@@ -508,10 +507,11 @@ mod tests {
                 | Edit::Paste { line_num, .. } => *line_num,
             };
             assert_eq!(
-                ln, next,
-                "JSON {json}: expected op line_num {next}, got {ln}"
+                ln,
+                pos + 1,
+                "JSON {json}: expected op line_num {}, got {ln}",
+                pos + 1
             );
-            next += 1;
         }
         assert!(jw.is_empty(), "unexpected JSON warnings for {json}: {jw:?}");
     }
