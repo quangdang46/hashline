@@ -994,6 +994,7 @@ fn emit_ops<W: Write>(
 /// anchor listing when `collect_anchors`, else empty. Ops are
 /// pre-sorted into file order; the single pass applies each one at its
 /// pre-edit line (`BOF` first, `EOF` last).
+#[allow(clippy::too_many_arguments)]
 fn stream_write(
     path: &Path,
     fc: &FileContent,
