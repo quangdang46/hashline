@@ -323,9 +323,9 @@ impl HashlineError {
             HashlineError::FileLocked { .. } => Some(
                 "another patch is holding the lock on this file; wait for it to finish and retry, or drop --lock to run without the lock",
             ),
-            HashlineError::Cancelled => Some(
-                "the client cancelled the request; retry it if the edit is still needed",
-            ),
+            HashlineError::Cancelled => {
+                Some("the client cancelled the request; retry it if the edit is still needed")
+            }
             HashlineError::Io(err) => io_hint(err),
             HashlineError::InvalidIndentAmount { .. } => {
                 Some("use an amount like '+4' to indent or '-2' to dedent")
@@ -597,7 +597,8 @@ impl HashlineError {
             | HashlineError::NoBlockResolver
             | HashlineError::ClipboardMissingRegister { .. }
             | HashlineError::ClipboardEmptyAnon
-            | HashlineError::UpdateFailed { .. } => None,
+            | HashlineError::UpdateFailed { .. }
+            | HashlineError::Cancelled => None,
             #[cfg(feature = "sha256-anchors")]
             HashlineError::Sha256Anchor(_) => None,
         }
