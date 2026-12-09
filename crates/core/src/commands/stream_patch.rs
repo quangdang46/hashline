@@ -522,7 +522,7 @@ fn stream_write(
                     continue;
                 }
                 // Inserts before this line.
-                while let Some(StreamOp::InsertBefore { line, texts }) = ops.get(op_idx) {
+                while let Some(StreamOp::InsertBefore { line, texts, .. }) = ops.get(op_idx) {
                     if *line != line_no {
                         break;
                     }
@@ -548,7 +548,7 @@ fn stream_write(
                 }
                 em.emit(lines[line_no - 1])?;
                 // Inserts after this line.
-                while let Some(StreamOp::InsertAfter { line, texts }) = ops.get(op_idx) {
+                while let Some(StreamOp::InsertAfter { line, texts, .. }) = ops.get(op_idx) {
                     if *line != line_no {
                         break;
                     }
@@ -655,8 +655,10 @@ fn changeset_for(ops: &[StreamOp], file_hash: String, new_count: usize, total: u
                 inserted.push(row);
             }
         }
+        let deleted_len = seg_deleted.len();
+        let inserted_len = seg_inserted.len();
         deleted.extend(seg_deleted.into_iter().skip(paired));
-        delta += seg_inserted.len() as isize - seg_deleted.len() as isize;
+        delta += inserted_len as isize - deleted_len as isize;
         i = j;
     }
     ChangeSet {
