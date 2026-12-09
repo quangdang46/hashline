@@ -1633,11 +1633,14 @@ fn prompt_list() -> Value {
 /// substituted from `arguments`. An unknown prompt name or a missing
 /// required argument is a -32602 error, not an empty message.
 fn prompt_get(name: &str, args: &Value) -> Result<Value, JsonRpcError> {
-    let spec = PROMPTS.iter().find(|p| p.name == name).ok_or_else(|| JsonRpcError {
-        code: -32602,
-        message: format!("unknown prompt: {name}"),
-        data: None,
-    })?;
+    let spec = PROMPTS
+        .iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: format!("unknown prompt: {name}"),
+            data: None,
+        })?;
     let mut values: HashMap<&str, String> = HashMap::new();
     for arg in spec.arguments {
         match args.get(arg.name).and_then(Value::as_str) {
@@ -1753,7 +1756,10 @@ pub(crate) fn read_requests<R: BufRead>(reader: &mut R, tx: mpsc::Sender<Incomin
         let request: JsonRpcRequest = match serde_json::from_str(trimmed) {
             Ok(req) => req,
             Err(e) => {
-                if tx.send(Incoming::ParseError(format!("parse error: {e}"))).is_err() {
+                if tx
+                    .send(Incoming::ParseError(format!("parse error: {e}")))
+                    .is_err()
+                {
                     break;
                 }
                 continue;
@@ -3217,7 +3223,10 @@ mod tests {
         };
         assert!(!handle_notification(&other));
         // The session still answers afterwards.
-        let resp = handle_request(&ping_request(json!("mcp-cancel-ignored")), &mut Session::new());
+        let resp = handle_request(
+            &ping_request(json!("mcp-cancel-ignored")),
+            &mut Session::new(),
+        );
         assert!(resp.error.is_none(), "{resp:?}");
     }
 
@@ -3288,7 +3297,11 @@ mod tests {
             notes.push(serde_json::from_str(&line).unwrap());
         }
         // Checkpoints at 4096 and 8192, plus the final tick at 9000.
-        assert!(notes.len() >= 3, "{}", serde_json::to_string(&notes).unwrap());
+        assert!(
+            notes.len() >= 3,
+            "{}",
+            serde_json::to_string(&notes).unwrap()
+        );
         for note in &notes {
             assert_eq!(note["method"], "notifications/progress");
             assert_eq!(note["params"]["progressToken"], "tok-progress-1");
@@ -3346,10 +3359,7 @@ mod tests {
         };
         let resp = handle_request(&req, &mut Session::new());
         assert!(resp.error.is_none(), "{resp:?}");
-        let prompts = resp.result.unwrap()["prompts"]
-            .as_array()
-            .unwrap()
-            .clone();
+        let prompts = resp.result.unwrap()["prompts"].as_array().unwrap().clone();
         let names: Vec<&str> = prompts
             .iter()
             .map(|p| p["name"].as_str().unwrap())
