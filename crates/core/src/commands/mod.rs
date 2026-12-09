@@ -1,6 +1,7 @@
 pub mod common;
 pub mod find_block;
 pub mod guide;
+pub mod json_patch;
 pub mod patch;
 pub mod read;
 pub mod remove;
