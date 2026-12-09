@@ -1358,7 +1358,9 @@ mod tests {
         let h1 = store.record("/tmp/tie.txt", "aaa", None);
         let h2 = store.record("/tmp/tie.txt", "bbb", None);
         for hash in [h1.as_str(), h2.as_str()] {
-            let path = dir.path().join(FileSnapshotStore::file_name("/tmp/tie.txt", hash));
+            let path = dir
+                .path()
+                .join(FileSnapshotStore::file_name("/tmp/tie.txt", hash));
             let bytes = std::fs::read(&path).unwrap();
             let mut file: SnapshotFile = serde_json::from_slice(&bytes).unwrap();
             file.snapshot.recorded_at = 1_700_000_000_000;
