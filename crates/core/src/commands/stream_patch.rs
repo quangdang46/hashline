@@ -655,6 +655,7 @@ mod tests {
             json,
             verbose,
             emit_anchors,
+            strict: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -686,6 +687,7 @@ mod tests {
             json: false,
             verbose,
             emit_anchors,
+            strict: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -811,6 +813,7 @@ mod tests {
             json: false,
             verbose: false,
             emit_anchors: false,
+            strict: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -868,6 +871,7 @@ mod tests {
             json: false,
             verbose: false,
             emit_anchors: false,
+            strict: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -894,6 +898,7 @@ mod tests {
             json: false,
             verbose: false,
             emit_anchors: false,
+            strict: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
