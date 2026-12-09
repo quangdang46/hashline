@@ -902,6 +902,62 @@ case_stream_cut_put_fallback_missing_register() {
     assert_eq "stream PUT missing register leaves file untouched" "line 1" "$(sed -n '1p' "$WORK/big.txt")"
 }
 
+mk_block_big() {
+    # 150-line .rs file: filler, then fn alpha [101..105], blank 106,
+    # fn beta [107..112], blank 113, fn gamma [114..117], blank 118,
+    # then filler to 150 — mirrors the unit-test block_content().
+    { seq 1 100 | sed 's/^/line /'
+      printf 'fn alpha() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n\nfn beta() {\n    let d = 4;\n    let e = 5;\n    let f = 6;\n    let g = 7;\n}\n\nfn gamma() {\n    let h = 8;\n    let i = 9;\n}\n\n'
+      seq 119 150 | sed 's/^/line /'
+    } > "$WORK/$1"
+}
+
+mk_block_big_nested() {
+    # 150-line .rs file: fn outer [101..107] with an if block [102..104]
+    # and a blank line 105 inside it — the shape where an INS.BLK span
+    # covers a DEL.BLK trailing blank.
+    { seq 1 100 | sed 's/^/line /'
+      printf 'fn outer() {\n    if cond {\n        let x = 1;\n    }\n\n    let y = 2;\n}\n\n'
+      seq 109 150 | sed 's/^/line /'
+    } > "$WORK/$1"
+}
+
+case_stream_delblk_blank_covered_by_earlier_delete() {
+    # The covering DEL comes first in patch order, so the normal path
+    # skips the DEL.BLK consume (already-deleted) and the patch streams.
+    mk_block_big f.rs
+    OUT=$("$HASHLINE" patch "$WORK/f.rs" "DEL 113
+DEL.BLK 107" 2>&1)
+    assert_exit "stream DEL.BLK covered-by-earlier-DEL exits 0" 0 $?
+    assert_eq "stream DEL.BLK covered-by-earlier-DEL line count" "143" "$(wc -l < "$WORK/f.rs" | tr -d ' ')"
+    assert_eq "stream DEL.BLK covered-by-earlier-DEL line 107" "fn gamma() {" "$(sed -n '107p' "$WORK/f.rs")"
+    assert_not_contains "stream DEL.BLK covered-by-earlier-DEL removed beta" "$(cat "$WORK/f.rs")" "fn beta"
+}
+
+case_stream_delblk_blank_covered_by_later_delete() {
+    # The covering DEL comes second: the normal path errors
+    # (already-deleted), so the patch still falls back and fails loudly.
+    mk_block_big f.rs
+    OUT=$("$HASHLINE" patch "$WORK/f.rs" "DEL.BLK 107
+DEL 113" 2>&1)
+    assert_exit "stream DEL.BLK covered-by-later-DEL exits 1" 1 $?
+    assert_contains "stream DEL.BLK covered-by-later-DEL errors" "$OUT" "already deleted"
+    assert_eq "stream DEL.BLK covered-by-later-DEL leaves file untouched" "fn beta() {" "$(sed -n '107p' "$WORK/f.rs")"
+}
+
+case_stream_delblk_blank_covered_by_insblk() {
+    # An INS.BLK span covering the trailing blank never deletes it, so
+    # the DEL.BLK consumes the blank and the patch streams.
+    mk_block_big_nested f.rs
+    OUT=$("$HASHLINE" patch "$WORK/f.rs" "INS.BLK.POST 101:
++extra
+DEL.BLK 102" 2>&1)
+    assert_exit "stream DEL.BLK covered-by-INS.BLK exits 0" 0 $?
+    assert_eq "stream DEL.BLK covered-by-INS.BLK line count" "147" "$(wc -l < "$WORK/f.rs" | tr -d ' ')"
+    assert_eq "stream DEL.BLK covered-by-INS.BLK line 104" "extra" "$(sed -n '104p' "$WORK/f.rs")"
+    assert_not_contains "stream DEL.BLK covered-by-INS.BLK removed if" "$(cat "$WORK/f.rs")" "if cond"
+}
+
 
 # Patch semantics / atomicity
 # ═════════════════════════════════════════════════════════════════════
@@ -1593,6 +1649,9 @@ t "stream: cut/put dry-run"              case_stream_cut_put_dry_run
 t "stream: cut/put verbose"              case_stream_cut_put_verbose
 t "stream: cut/put long-jump fallback"   case_stream_cut_put_fallback_long_jump
 t "stream: cut/put missing register"     case_stream_cut_put_fallback_missing_register
+t "stream: DEL.BLK blank covered by earlier DEL" case_stream_delblk_blank_covered_by_earlier_delete
+t "stream: DEL.BLK blank covered by later DEL"  case_stream_delblk_blank_covered_by_later_delete
+t "stream: DEL.BLK blank covered by INS.BLK"    case_stream_delblk_blank_covered_by_insblk
 
 t "patch: atomic batch on stale"         case_atomic_batch_on_stale
 t "patch: stdin multi-op"                case_patch_stdin_multi_op
