@@ -1291,6 +1291,35 @@ case_mcp_progress_on_read() {
     assert_contains "MCP progress final tick" "$OUT" '"progress":20000'
 }
 
+# Roots: a roots/list_changed notification is consumed silently — the
+# server neither answers it nor logs an error (issue #133). One-shot
+# harness: no roots/list round-trip is possible here (a server-initiated
+# request needs an interactive client); the round-trip is covered by
+# crates/core/tests/mcp_roots.rs.
+case_mcp_roots_list_changed_notification() {
+    OUT=$(printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}' | "$HASHLINE" mcp 2>/dev/null)
+    assert_eq "MCP roots list_changed produces no output" "" "$OUT"
+}
+
+# Roots: a client answering roots/list is routed to the pending fetch,
+# not treated as a malformed request (issue #133). One-shot harness: no
+# fetch is pending, so the response is dropped silently.
+case_mcp_roots_list_response_routed() {
+    OUT=$(printf '%s\n' '{"jsonrpc":"2.0","id":"hashline-roots-1","result":{"roots":[{"uri":"file:///tmp","name":"tmp"}]}}' | "$HASHLINE" mcp 2>/dev/null)
+    assert_eq "MCP roots/list response produces no output" "" "$OUT"
+}
+
+# Roots: initialize with the roots capability is accepted like any
+# other capability (issue #133). The server advertises no roots
+# capability itself — roots is a client capability.
+case_mcp_initialize_with_roots_capability() {
+    local req="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"roots\":{\"listChanged\":true}},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"0\"}}}"
+    OUT=$(mcp_call "$req")
+    assert_contains "MCP initialize with roots capability answers protocolVersion" "$OUT" '"protocolVersion":"2024-11-05"'
+    assert_contains "MCP initialize advertises tools capability" "$OUT" '"tools":{}'
+    assert_contains "MCP initialize advertises resources capability" "$OUT" '"resources":{}'
+}
+
 case_env_return_anchors() {
     mk f.txt "a
 b"
@@ -1407,6 +1436,9 @@ t "mcp: prompts/list"                    case_mcp_prompts_list
 t "mcp: prompts/get"                     case_mcp_prompts_get
 t "mcp: cancelled request"               case_mcp_cancelled_request
 t "mcp: progress on read"                case_mcp_progress_on_read
+  t "mcp: roots list_changed notification" case_mcp_roots_list_changed_notification
+  t "mcp: roots/list response routed"     case_mcp_roots_list_response_routed
+  t "mcp: initialize with roots cap"      case_mcp_initialize_with_roots_capability
 
 t "anchors: qualified SWAP no warning"   case_swap_qualified_no_hashless_warning
 t "anchors: bare DEL warns"              case_del_bare_warns_hashless
