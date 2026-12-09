@@ -124,18 +124,18 @@ pub fn clear_request(id: &Value) {
 
 thread_local! {
     /// JSON key of the request currently executing on this thread, if any.
-    static CURRENT_REQUEST: RefCell<Option<String>> = RefCell::new(None);
+    static CURRENT_REQUEST: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The `progressToken` the current request supplied, if any.
-    static CURRENT_TOKEN: RefCell<Option<Value>> = RefCell::new(None);
+    static CURRENT_TOKEN: RefCell<Option<Value>> = const { RefCell::new(None) };
     /// Where progress notifications for the current request go. The
     /// transport owns the receiving end (a writer thread); a thread
     /// with no sink emits nothing.
-    static PROGRESS_SINK: RefCell<Option<mpsc::Sender<String>>> = RefCell::new(None);
+    static PROGRESS_SINK: RefCell<Option<mpsc::Sender<String>>> = const { RefCell::new(None) };
     /// Set when [`check_cancelled`] has fired on this thread since the
     /// current request began — lets a caller that could only surface an
     /// `io::Error` (e.g. the streaming write closure) recover the
     /// cancellation afterwards via [`was_cancelled`].
-    static CANCELLED_OBSERVED: Cell<bool> = Cell::new(false);
+    static CANCELLED_OBSERVED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Begin executing a request on this thread: remember its id (for
