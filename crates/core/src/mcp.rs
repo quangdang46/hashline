@@ -213,6 +213,7 @@ fn tool_list() -> ToolList {
                         "patch": {"type": "string", "description": MCP_PATCH_FORMAT},
                         "dry_run": {"type": "boolean", "description": "Default false. Validate/apply in memory without writing. Returns a bounded unified-diff-style change list (same @@/+/− rows as `patch --dry-run`), never the whole file. Parser and apply-time warnings, when present, appear before the diff. Not a diff of context; no fresh anchor listing, even if return_updated_anchors is true."},
                         "return_updated_anchors": {"type": "boolean", "description": "Default false. After a successful non-dry-run write, append the complete [path#HASH] and N:hh|content listing for follow-up edits. Otherwise only changed rows are returned, unless the server enables HASHLINE_RETURN_ANCHORS."},
+                        "strict": {"type": "boolean", "description": "Default false. Reject patches that anchor existing lines by bare line number (N) with no content hash; use N:hh anchors from read instead. Also enabled server-wide by HASHLINE_STRICT=1."},
                         "json": {"type": "boolean", "description": "Return the result as a JSON object (success, file, hash, edits_applied, changed, warnings, updated_anchors when requested) instead of compact text; default false. structuredContent carries the same object either way."}
                     },
                     "required": ["file", "patch"]
@@ -565,6 +566,7 @@ fn handle_patch(
     dry_run: bool,
     return_updated_anchors: bool,
     json: bool,
+    strict: bool,
 ) -> ToolOutput {
     let path = Path::new(file);
     let fc = match FileContent::load(path) {
@@ -592,6 +594,13 @@ fn handle_patch(
         return err_output(&HashlineError::PatchRejected {
             reason: reason.into_boxed_str(),
         });
+    }
+    // Strict mode (issue #131): bare `N` anchors apply by position only.
+    // Reject before any write, like the CLI --strict gate.
+    if strict || crate::commands::patch::strict_from_env() {
+        if let Err(e) = crate::commands::patch::reject_hashless_anchors(&warnings) {
+            return err_output(&e);
+        }
     }
     if edits.is_empty() {
         let error = if warnings.is_empty() {
@@ -908,6 +917,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, JsonRpcError> {
             opt_bool(args, "dry_run"),
             opt_bool(args, "return_updated_anchors"),
             opt_bool(args, "json"),
+            opt_bool(args, "strict"),
         ),
         "write" | "hashline_write" => handle_write(
             require_str(args, "file")?,
@@ -1240,7 +1250,7 @@ mod tests {
             ),
             (
                 "patch",
-                json!({"file": "string", "patch": "string", "dry_run": "boolean", "return_updated_anchors": "boolean", "json": "boolean"}),
+                json!({"file": "string", "patch": "string", "dry_run": "boolean", "return_updated_anchors": "boolean", "json": "boolean", "strict": "boolean"}),
                 json!(["file", "patch"]),
             ),
             (
@@ -1334,6 +1344,41 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn strict_patch_rejects_bare_anchor_through_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let original = "one\ntwo\nthree\n";
+        std::fs::write(&path, original).unwrap();
+        let file = path.to_str().unwrap();
+        // Strict: bare anchor rejected, file untouched.
+        let rejected = call_tool(
+            "patch",
+            &json!({"file": file, "patch": "SWAP 2:\n+replaced", "strict": true}),
+        )
+        .unwrap();
+        assert_eq!(rejected.get("isError"), Some(&json!(true)), "{rejected}");
+        assert!(
+            rejected["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("bare line-number anchors"),
+            "{rejected}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        // Non-strict: the same patch applies.
+        let applied = call_tool(
+            "patch",
+            &json!({"file": file, "patch": "SWAP 2:\n+replaced"}),
+        )
+        .unwrap();
+        assert!(applied.get("isError").is_none(), "{applied}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "one\nreplaced\nthree\n"
+        );
     }
 
     #[test]
