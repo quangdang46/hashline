@@ -14,6 +14,9 @@ Format: grouped by release tag (newest first). `Thanks` credits non-maintainer c
 
 ## [Unreleased]
 
+### Added
+- **CI performance job + refreshed benchmarks** — a non-blocking `perf` job runs the `crates/core/tests/performance.rs` envelopes with `HASHLINE_RUN_PERF=1` on ubuntu-latest (release build), prints the measured best-of-5 timings to the log, and uploads them as an artifact. The envelope tests now print their measured times, and a new envelope covers a 1-line `SWAP` on a 100k-line file. Fresh numbers are in `bench-results/bench-2026-12-09.md`.
+
 ### Docs
 - **Drift sweep** — README, the built-in guide, and CONTRACT corrected to the v2 anchor format (4-hex `N:hhhh` in every example; the guide's MCP list now counts 8 tools including `search`/`verify`, and its `changed[]` note now says `n`, not `line`); README gains the missing `search`/`verify`/`stats` commands and the `--strict` / `--input-format json` patch flags; the stale "~280 µs anchor resolution" claim is dropped and the FAQ performance numbers are marked as the pre-#134 (v0.9.23) baseline; CONTRACT's `find-block` text shape gains the missing `file_lines` field and its 2-hex hash examples are 4-hex. No behavior changes.
 

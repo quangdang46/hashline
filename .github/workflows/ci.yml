@@ -33,3 +33,33 @@ jobs:
       # CLI-level end-to-end suite (POSIX shell; skipped on Windows).
       - if: runner.os != 'Windows'
         run: bash scripts/e2e.sh "$PWD/target/release/hashline"
+
+  perf:
+    # Non-blocking by design: CI runners are shared/noisy hardware, so an
+    # envelope miss is signal, not a merge gate. Runs the
+    # crates/core/tests/performance.rs envelopes (read/stats/verify/patch)
+    # against a release build and uploads the measured timings.
+    name: Perf envelopes (ubuntu)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+
+      - name: Run performance envelopes
+        env:
+          HASHLINE_RUN_PERF: "1"
+        run: |
+          set -o pipefail
+          cargo test --release --locked -p hashline --test performance -- --nocapture 2>&1 | tee perf-results.txt
+
+      - name: Upload measured timings
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: perf-results
+          path: perf-results.txt
+          if-no-files-found: error

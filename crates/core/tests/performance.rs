@@ -21,6 +21,7 @@ fn hash_read_json_10k_lines_stays_within_envelope() {
         assert_eq!(code, 0, "expected success, got stderr: {stderr}");
     });
 
+    eprintln!("PERF read_json_10k best-of-{RUNS} = {best:?} (envelope 80ms)");
     assert!(
         best <= Duration::from_millis(80),
         "expected read --json best-of-{RUNS} to stay under 80ms, got {:?}",
@@ -42,6 +43,7 @@ fn stats_json_10k_lines_stays_within_envelope() {
         assert_eq!(parsed["line_count"], 10_000);
     });
 
+    eprintln!("PERF stats_json_10k best-of-{RUNS} = {best:?} (envelope 120ms)");
     assert!(
         best <= Duration::from_millis(120),
         "expected stats --json best-of-{RUNS} to stay under 120ms, got {:?}",
@@ -87,9 +89,48 @@ fn verify_json_100_anchors_stays_within_envelope() {
         );
     });
 
+    eprintln!("PERF verify_100_anchors_10k best-of-{RUNS} = {best:?} (envelope 120ms)");
     assert!(
         best <= Duration::from_millis(120),
         "expected verify 100 anchors best-of-{RUNS} to stay under 120ms, got {:?}",
+        best
+    );
+}
+
+#[test]
+fn patch_swap_1_line_100k_lines_stays_within_envelope() {
+    if std::env::var_os(PERF_ENV).is_none() {
+        eprintln!("skipping performance test; set {PERF_ENV}=1 to enable");
+        return;
+    }
+
+    // One-line SWAP on a 100k-line file: the headline #132 metric (the
+    // 2026-11-09 baseline measured ~111ms on Windows for this shape).
+    // The fixture is restored before every timed run, outside the timed
+    // window, so each run patches the same content.
+    let fixture = generate_fixture(100_000);
+    let file = tmpfile(&fixture);
+    let file_arg = file.to_string_lossy().into_owned();
+    let mut best = Duration::MAX;
+    for _ in 0..RUNS {
+        std::fs::write(&file, &fixture).expect("restore fixture");
+        let start = Instant::now();
+        let (stdout, stderr, code) = run_hashline(&[
+            "patch",
+            &file_arg,
+            "SWAP 50000:\n+fn patched_line_50000() {}",
+        ]);
+        assert_eq!(
+            code, 0,
+            "expected success, got stderr: {stderr}, stdout: {stdout}"
+        );
+        best = best.min(start.elapsed());
+    }
+
+    eprintln!("PERF patch_swap_1_line_100k best-of-{RUNS} = {best:?} (envelope 300ms)");
+    assert!(
+        best <= Duration::from_millis(300),
+        "expected patch SWAP 1 line on 100k best-of-{RUNS} to stay under 300ms, got {:?}",
         best
     );
 }
