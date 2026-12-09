@@ -121,10 +121,12 @@ const MCP_INSTRUCTIONS: &str = "\
 Use hashline tools for hash-anchored edits rather than str_replace-style matching.
 Workflow:
 1. Call read with {\"file\":\"path\"} and inspect the content.
-2. Call patch with the same file and a textual patch string. Put multiple
-   operations in that string, not CLI commands or a structured edits array.
-3. Verify the result and inspect any warnings. For another edit, use the full
-   fresh listing requested with return_updated_anchors=true, or call read again.
+2. Call patch with the same file and a textual patch string, or a
+   structured `operations` array. Put multiple operations in one call.
+3. Verify the result and inspect any warnings. For another edit, use the
+   full fresh listing returned by default with each patch, or call read
+   again. Use `search` to find lines by content without reading the whole
+   file, and `verify` to check anchors are still fresh before patching.
 
 Critical rules:
 - Copy 1-based N:hhhh anchors from the latest read; never invent or adjust hashes.
@@ -137,7 +139,7 @@ Critical rules:
 - On stale anchors or invalid targets, read again, reassess, and rebuild the
   patch; never bypass the error by stripping hashes.
 
-Tools: read, patch, write, find_block, remove_file, rename_file.
+Tools: read, patch, write, find_block, search, verify, remove_file, rename_file.
 Use write for new files, patch for existing-file edits. See patch's parameter
 schema for grammar, payload escaping, MCP examples, results and write limits.";
 
@@ -167,7 +169,7 @@ Insert: {"name":"patch","arguments":{"file":"a.txt","patch":"INS.POST 2:ab:\n+ad
 Delete: {"name":"patch","arguments":{"file":"a.txt","patch":"DEL 2:ab..4"}}
 Multiple operations: {"name":"patch","arguments":{"file":"a.txt","patch":"SWAP 2:ab:\n+replacement\nDEL 5:cd\nINS.TAIL:\n+last","return_updated_anchors":true}}
 
-All targets in a batch refer to the same pre-edit file, not intermediate output. Keep operations independent and non-overlapping. Unknown/malformed operation keywords can reject the whole patch; other parser warnings may accompany a successful edit. Parsing/application failures do not write the file; this is not a crash-safe or concurrent-write guarantee. On failure, inspect the error, read again for stale/invalid anchors, and rebuild rather than guessing or removing hashes. Success returns OK path#hash edits=N changed=N and rows (~N:hhhh|content modified, +N:hhhh|content inserted, -N deleted), plus parser warnings when present; full fresh anchors require return_updated_anchors (or server environment opt-in via HASHLINE_RETURN_ANCHORS). Writes are direct, not crash-safe transactions, and do not lock out concurrent writers.
+All targets in a batch refer to the same pre-edit file, not intermediate output. Keep operations independent and non-overlapping. Unknown/malformed operation keywords can reject the whole patch; other parser warnings may accompany a successful edit. Parsing/application failures do not write the file; this is not a crash-safe or concurrent-write guarantee. On failure, inspect the error, read again for stale/invalid anchors, and rebuild rather than guessing or removing hashes. Success returns OK path#hash edits=N changed=N and rows (~N:hhhh|content modified, +N:hhhh|content inserted, -N deleted), plus parser warnings when present; the full fresh anchor listing is returned by default (pass return_updated_anchors: false to opt out; dry-run never returns it). Writes are direct, not crash-safe transactions, and do not lock out concurrent writers.
 
 Structured alternative: pass `operations` (an array of operation objects) instead of `patch` — same ops, no `+`-prefix escaping, schema-validated per operation. Pass `request_id` (a client-chosen unique string, e.g. a UUID) to make a retry safe: repeating the same request_id with the same arguments returns the first result without re-applying; reusing it with different arguments is an error."#;
 
@@ -218,7 +220,7 @@ fn tool_list() -> ToolList {
                         "operations": {"type": "array", "description": "Structured alternative to `patch`: an array of operation objects, each {op, line/from/to, hash/end_hash, at, lines}. Ops: swap {line, hash?, lines}, swap_range {from, to, hash?, end_hash?, lines}, delete {line, hash?}, delete_range {from, to, hash?, end_hash?}, insert {at: before|after|bof|eof, line?, hash?, lines}, replace_block {line, hash?, lines}, delete_block {line, hash?}, insert_block_after/insert_block_before {line, hash?, lines}. hash/end_hash are 2-hex (v1) or 4-hex (v2) anchors; an op without hash anchors by bare line number (rejected under strict). swap with lines: [] deletes the line. Exactly one of `patch` / `operations` must be present."},
                         "request_id": {"type": "string", "description": "Optional client-chosen idempotency key for this patch. Repeating the same request_id with the same arguments returns the first result without re-applying; reusing it with different arguments is an error. Use a fresh id for each new patch (e.g. a UUID)."},
                         "dry_run": {"type": "boolean", "description": "Default false. Validate/apply in memory without writing. Returns a bounded unified-diff-style change list (same @@/+/− rows as `patch --dry-run`), never the whole file. Parser and apply-time warnings, when present, appear before the diff. Not a diff of context; no fresh anchor listing, even if return_updated_anchors is true."},
-                        "return_updated_anchors": {"type": "boolean", "description": "Default false. After a successful non-dry-run write, append the complete [path#HASH] and N:hhhh|content listing for follow-up edits. Otherwise only changed rows are returned, unless the server enables HASHLINE_RETURN_ANCHORS."},
+                        "return_updated_anchors": {"type": "boolean", "description": "Default true. After a successful non-dry-run write, append the complete [path#HASH] and N:hhhh|content listing for follow-up edits, so the next edit needs no extra read. Pass false to get only changed rows. Dry-run never returns the listing."},
                         "strict": {"type": "boolean", "description": "Default false. Reject patches that anchor existing lines by bare line number (N) with no content hash; use N:hhhh anchors from read instead. Also enabled server-wide by HASHLINE_STRICT=1."},
                         "json": {"type": "boolean", "description": "Return the result as a JSON object (success, file, hash, edits_applied, changed, warnings, updated_anchors when requested) instead of compact text; default false. structuredContent carries the same object either way."}
                     },
@@ -251,6 +253,35 @@ fn tool_list() -> ToolList {
                         "json": {"type": "boolean", "description": "Return the block payload as a JSON object (file, line_count, language, block_lines) instead of compact text; default false. structuredContent carries the same object either way."}
                     },
                     "required": ["file", "anchor"]
+                })),
+            },
+            ToolDefinition {
+                name: "search".into(),
+                description: "Find lines matching a substring or regex and return their N:hhhh anchors, so an agent never has to read a whole file and map grep output back to line numbers. Same matching as the `search` CLI command.".into(),
+                input_schema: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "file": {"type": "string", "description": "Path to the existing UTF-8 text file to search"},
+                        "pattern": {"type": "string", "description": "Substring to find, or a Rust regex when regex is true"},
+                        "regex": {"type": "boolean", "description": "Treat pattern as a Rust regex; default false. An invalid regex is an error, not an empty result"},
+                        "ignore_case": {"type": "boolean", "description": "Case-insensitive matching; default false"},
+                        "limit": {"type": "integer", "description": "Maximum number of matches to report; default unlimited"},
+                        "json": {"type": "boolean", "description": "Return a JSON object (file, hash, match_count, matches: [{n, hash, content}]) instead of compact text; default false. structuredContent carries the same object either way."}
+                    },
+                    "required": ["file", "pattern"]
+                })),
+            },
+            ToolDefinition {
+                name: "verify".into(),
+                description: "Check that N:hhhh anchors from an earlier read still point at the same content, before spending a patch on them. Returns one OK/STALE/MISSING row per anchor; stale or missing anchors make the result an error (after the full report), so a retry can gate on it.".into(),
+                input_schema: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "file": {"type": "string", "description": "Path to the existing UTF-8 text file the anchors came from"},
+                        "anchors": {"type": "array", "description": "Anchors to check, e.g. [\"2:abcd\", \"5:1234\"]; a bare line number is rejected"},
+                        "json": {"type": "boolean", "description": "Return a JSON object (file, hash, checked, ok, stale, missing, results: [{n, hash, status, actual}]) instead of compact text; default false. structuredContent carries the same object either way."}
+                    },
+                    "required": ["file", "anchors"]
                 })),
             },
             ToolDefinition {
@@ -535,16 +566,16 @@ fn changed_json(changeset: &crate::types::ChangeSet) -> Value {
     let mut changed: Vec<Value> = Vec::new();
     for l in &changeset.modified {
         changed.push(serde_json::json!({
-            "type": "modified", "line": l.line, "hash": l.hash, "content": l.content,
+            "type": "modified", "n": l.line, "hash": l.hash, "content": l.content,
         }));
     }
     for l in &changeset.inserted {
         changed.push(serde_json::json!({
-            "type": "inserted", "line": l.line, "hash": l.hash, "content": l.content,
+            "type": "inserted", "n": l.line, "hash": l.hash, "content": l.content,
         }));
     }
     for &n in &changeset.deleted {
-        changed.push(serde_json::json!({"type": "deleted", "line": n}));
+        changed.push(serde_json::json!({"type": "deleted", "n": n}));
     }
     Value::Array(changed)
 }
@@ -565,6 +596,139 @@ fn updated_anchors_json(changeset: &crate::types::ChangeSet) -> Value {
             })
             .collect(),
     )
+}
+
+/// MCP `search`: same matching and output shapes as the `search` CLI
+/// command (compact text by default, JSON object with `json: true`).
+fn handle_search(
+    file: &str,
+    pattern: &str,
+    regex: bool,
+    ignore_case: bool,
+    limit: Option<usize>,
+    json: bool,
+) -> ToolOutput {
+    let path = Path::new(file);
+    let fc = match FileContent::load(path) {
+        Ok(fc) => fc,
+        Err(e) => return err_output(&e),
+    };
+    let (matches, total) = match crate::commands::search::search_matches(
+        &fc, pattern, regex, ignore_case, limit,
+    ) {
+        Ok(found) => found,
+        Err(e) => return err_output(&e),
+    };
+    if json {
+        let structured = serde_json::json!({
+            "success": true,
+            "file": fc.path.display().to_string(),
+            "hash": fc.hash,
+            "match_count": matches.len(),
+            "matches": matches
+                .iter()
+                .map(|(n, content, h)| serde_json::json!({
+                    "n": n,
+                    "hash": hash::format_short_hash16(*h),
+                    "content": content,
+                }))
+                .collect::<Vec<_>>(),
+        });
+        let text = serde_json::to_string(&structured).unwrap_or_default();
+        return ok_output(text, structured);
+    }
+    let mut text = format!(
+        "OK file={} matches={} file_lines={}",
+        crate::output::escape_compact_field(&fc.path.display().to_string()),
+        matches.len(),
+        total
+    );
+    for (line_no, content, short_hash) in &matches {
+        text.push_str(&format!(
+            "\n{}:{}|{}",
+            line_no,
+            hash::format_short_hash16(*short_hash),
+            content
+        ));
+    }
+    ok_output_text_only(text)
+}
+
+/// MCP `verify`: same report as the `verify` CLI command. A stale or
+/// missing anchor still returns the full report — but as a failed result
+/// (`success: false`, so `isError` is set), mirroring the CLI's
+/// print-then-fail behavior.
+fn handle_verify(file: &str, anchors: &[String], json: bool) -> ToolOutput {
+    let path = Path::new(file);
+    let fc = match FileContent::load(path) {
+        Ok(fc) => fc,
+        Err(e) => return err_output(&e),
+    };
+    let rows = match crate::commands::verify::verify_anchors(&fc, anchors) {
+        Ok(rows) => rows,
+        Err(e) => return err_output(&e),
+    };
+    let ok = rows.iter().filter(|r| r.status == "OK").count();
+    let stale = rows.iter().filter(|r| r.status == "STALE").count();
+    let missing = rows.iter().filter(|r| r.status == "MISSING").count();
+    let success = stale == 0 && missing == 0;
+    if json {
+        let structured = serde_json::json!({
+            "success": success,
+            "file": fc.path.display().to_string(),
+            "hash": fc.hash,
+            "checked": rows.len(),
+            "ok": ok,
+            "stale": stale,
+            "missing": missing,
+            "results": rows
+                .iter()
+                .map(|r| serde_json::json!({
+                    "n": r.line,
+                    "hash": r.hash,
+                    "status": r.status,
+                    "actual": r.actual,
+                }))
+                .collect::<Vec<_>>(),
+        });
+        let text = serde_json::to_string(&structured).unwrap_or_default();
+        return ToolOutput {
+            text,
+            structured: Some(structured),
+        };
+    }
+    let mut text = format!(
+        "OK file={} checked={} ok={} stale={} missing={}",
+        crate::output::escape_compact_field(&fc.path.display().to_string()),
+        rows.len(),
+        ok,
+        stale,
+        missing
+    );
+    for row in &rows {
+        match row.status {
+            "STALE" => text.push_str(&format!(
+                "\n{}:{} STALE actual={}",
+                row.line,
+                row.hash,
+                row.actual.as_deref().unwrap_or("")
+            )),
+            "MISSING" => text.push_str(&format!("\n{}:{} MISSING", row.line, row.hash)),
+            _ => text.push_str(&format!("\n{}:{} OK", row.line, row.hash)),
+        }
+    }
+    ToolOutput {
+        text,
+        structured: Some(serde_json::json!({
+            "success": success,
+            "file": fc.path.display().to_string(),
+            "hash": fc.hash,
+            "checked": rows.len(),
+            "ok": ok,
+            "stale": stale,
+            "missing": missing,
+        })),
+    }
 }
 
 fn handle_patch(
@@ -922,7 +1086,11 @@ fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, JsonRpcError> 
 }
 
 fn opt_bool(args: &Value, key: &str) -> bool {
-    args.get(key).and_then(Value::as_bool).unwrap_or(false)
+    opt_bool_default(args, key, false)
+}
+
+fn opt_bool_default(args: &Value, key: &str, default: bool) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
 
 /// Idempotency for MCP `patch` (refs #133): a retry of a timed-out call
@@ -1010,7 +1178,7 @@ fn call_patch_with_idempotency(args: &Value) -> Result<ToolOutput, JsonRpcError>
             patch_arg,
             ops_arg,
             opt_bool(args, "dry_run"),
-            opt_bool(args, "return_updated_anchors"),
+            opt_bool_default(args, "return_updated_anchors", true),
             opt_bool(args, "json"),
             opt_bool(args, "strict"),
         )
@@ -1050,6 +1218,27 @@ fn call_patch_with_idempotency(args: &Value) -> Result<ToolOutput, JsonRpcError>
 fn call_tool(name: &str, args: &Value) -> Result<Value, JsonRpcError> {
     let output = match name {
         "read" | "hashline_read" => handle_read(require_str(args, "file")?, opt_bool(args, "json")),
+        "search" | "hashline_search" => handle_search(
+            require_str(args, "file")?,
+            require_str(args, "pattern")?,
+            opt_bool(args, "regex"),
+            opt_bool(args, "ignore_case"),
+            args.get("limit").and_then(Value::as_u64).map(|v| v as usize),
+            opt_bool(args, "json"),
+        ),
+        "verify" | "hashline_verify" => {
+            let anchors = args
+                .get("anchors")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<String>>()
+                })
+                .unwrap_or_default();
+            handle_verify(require_str(args, "file")?, &anchors, opt_bool(args, "json"))
+        }
         "patch" | "hashline_patch" => call_patch_with_idempotency(args)?,
         "write" | "hashline_write" => handle_write(
             require_str(args, "file")?,
@@ -1396,6 +1585,16 @@ mod tests {
                 json!(["file", "anchor"]),
             ),
             (
+                "search",
+                json!({"file": "string", "pattern": "string", "regex": "boolean", "ignore_case": "boolean", "limit": "integer", "json": "boolean"}),
+                json!(["file", "pattern"]),
+            ),
+            (
+                "verify",
+                json!({"file": "string", "anchors": "array", "json": "boolean"}),
+                json!(["file", "anchors"]),
+            ),
+            (
                 "remove_file",
                 json!({"file": "string", "json": "boolean"}),
                 json!(["file"]),
@@ -1720,6 +1919,102 @@ mod tests {
             "{second}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\nTWO\nthree\n");
+    }
+
+    #[test]
+    fn search_tool_returns_anchors_through_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let file = path.to_str().unwrap();
+        std::fs::write(&path, "alpha\nbeta\ngamma\nbeta two\n").unwrap();
+        let result = call_tool(
+            "search",
+            &json!({"file": file, "pattern": "beta"}),
+        )
+        .unwrap();
+        assert!(result.get("isError").is_none(), "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("matches=2"), "{text}");
+        assert!(text.contains("2:"), "{text}");
+        assert!(text.contains("|beta"), "{text}");
+        assert!(!text.contains("alpha"), "{text}");
+
+        let json_result = call_tool(
+            "search",
+            &json!({"file": file, "pattern": "beta", "json": true}),
+        )
+        .unwrap();
+        let payload = &json_result["structuredContent"];
+        assert_eq!(payload["match_count"], 2);
+        assert_eq!(payload["matches"][0]["n"], 2);
+        assert_eq!(payload["matches"][0]["content"], "beta");
+
+        let bad = call_tool(
+            "search",
+            &json!({"file": file, "pattern": "(", "regex": true}),
+        )
+        .unwrap();
+        assert_eq!(bad.get("isError"), Some(&json!(true)), "{bad}");
+    }
+
+    #[test]
+    fn verify_tool_reports_stale_as_error_through_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let file = path.to_str().unwrap();
+        std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+        let read: Value = serde_json::from_str(&handle_read(file, true).text).unwrap();
+        let h1 = read["lines"][0]["hash"].as_str().unwrap().to_string();
+        let h2 = read["lines"][1]["hash"].as_str().unwrap().to_string();
+        let ok_result = call_tool(
+            "verify",
+            &json!({"file": file, "anchors": [format!("1:{h1}"), format!("2:{h2}"),]}),
+        )
+        .unwrap();
+        assert!(ok_result.get("isError").is_none(), "{ok_result}");
+        assert!(
+            ok_result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("checked=2 ok=2"),
+            "{ok_result}"
+        );
+
+        let stale_result = call_tool(
+            "verify",
+            &json!({"file": file, "anchors": ["2:0000"], "json": true}),
+        )
+        .unwrap();
+        assert_eq!(stale_result.get("isError"), Some(&json!(true)), "{stale_result}");
+        assert_eq!(stale_result["structuredContent"]["stale"], 1);
+        assert_eq!(stale_result["structuredContent"]["results"][0]["status"], "STALE");
+    }
+
+    #[test]
+    fn patch_returns_fresh_anchors_by_default_in_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let file = path.to_str().unwrap();
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        // No return_updated_anchors param: the listing comes back by default.
+        let result = call_tool(
+            "patch",
+            &json!({"file": file, "patch": "SWAP 2:\n+replaced"}),
+        )
+        .unwrap();
+        assert!(result.get("isError").is_none(), "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&format!("\n[{file}#")), "{text}");
+        assert!(text.contains("1:"), "{text}");
+        // Explicit false still opts out.
+        let no_anchors = call_tool(
+            "patch",
+            &json!({"file": file, "patch": "SWAP 1:\n+uno", "return_updated_anchors": false}),
+        )
+        .unwrap();
+        assert!(no_anchors.get("isError").is_none(), "{no_anchors}");
+        let text = no_anchors["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains(&format!("\n[{file}#")), "{text}");
     }
 
     #[test]
