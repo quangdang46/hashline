@@ -1,32 +1,46 @@
-//! Streaming single-operation patch fast-path (issue #132).
+//! Streaming patch fast-path (issue #132).
 //!
 //! The normal patch path clones the whole file into a `Vec<String>`,
 //! hashes every line that carries an anchor, joins the result back into
 //! one `String`, and writes it — several O(file) passes with O(file)
-//! allocation, for what is usually a 1-line edit. `sed -i` rewrites the
-//! file too, but it streams: the gap between hashline (~111 ms for a
+//! allocation, for what is usually a few small edits. `sed -i` rewrites
+//! the file too, but it streams: the gap between hashline (~111 ms for a
 //! 1-line patch on 100k lines) and `sed` (~65 ms) is mostly those extra
 //! passes, not the write itself.
 //!
-//! This module streams the common case instead: one simple operation
-//! (a 1-for-1 `SWAP`, a contiguous `DEL` range, or an `INS` at one
-//! anchor) on a large LF file is copied line-by-line from the loaded
-//! text straight into an atomic temp file, hashing only the anchor
-//! line(s) it validates and the replacement/inserted lines it emits.
-//! The result file hash is accumulated incrementally with a streaming
-//! xxh3 and verified by re-hashing the written file — no whole-file
-//! `String` is ever materialised.
+//! This module streams the common case instead: a batch of simple
+//! operations (1-for-1 `SWAP`s, contiguous `DEL` ranges, `INS` at one
+//! anchor each) on a large LF file is copied line-by-line from the
+//! loaded text straight into an atomic temp file in a single pass,
+//! hashing only the anchor line(s) it validates and the
+//! replacement/inserted lines it emits. The result file hash is
+//! accumulated incrementally with a streaming xxh3 and verified by
+//! re-hashing the written file — no whole-file `String` is ever
+//! materialised. All targets refer to the pre-edit file, so ops are
+//! sorted into file order first and applied at their original lines.
 //!
 //! Eligibility is deliberately narrow and every doubt falls back to the
-//! normal path (`None`): multi-op patches, block ops, `CUT`/`PUT`,
-//! CRLF/CR/BOM/mixed endings, small files, dry-run, `--verbose`
-//! (which dumps the full file), `--emit-anchors` (which needs a
-//! full-file anchor listing), and any anchor hash that does not match
-//! exactly at the stated line (the normal path owns fuzzy relocation
-//! and stale-anchor errors). A fast-path write is always atomic
-//! (temp file + fsync + rename), even when `--safe` was not passed —
-//! strictly safer than the direct truncate+write the normal path uses
-//! by default, and the rename itself is O(1).
+//! normal path (`None`): block ops, `CUT`/`PUT`, overlapping ranges,
+//! inserts anchored inside a swapped/deleted range, CRLF/CR/BOM/mixed
+//! endings, small files, dry-run, `--verbose` (which dumps the full
+//! file), `--emit-anchors` (which needs a full-file anchor listing),
+//! and any anchor hash that does not match exactly at the stated line
+//! (the normal path owns fuzzy relocation and stale-anchor errors). A
+//! fast-path write is always atomic (temp file + fsync + rename), even
+//! when `--safe` was not passed — strictly safer than the direct
+//! truncate+write the normal path uses by default, and the rename
+//! itself is O(1).
+//!
+//! The reported changeset reproduces the normal path's classification
+//! exactly for accepted batches: ops with no untouched original line
+//! between them form one segment, and inside a segment deleted lines
+//! pair with inserted lines front-to-front (a delete run immediately
+//! followed by an insert run is a rewrite, so those lines report as
+//! `modified`). One documented divergence remains, shared with the
+//! single-op path: when inserted content is byte-identical to a nearby
+//! deleted line, the normal path's LCS diff may align them as equal
+//! and report fewer changes, while this path reports the delete +
+//! insert it was asked for. The file bytes are identical either way.
 
 use std::cell::Cell;
 use std::io::{Read, Write};
@@ -100,41 +114,155 @@ impl StreamOp {
             | StreamOp::InsertEof { texts } => total + texts.len(),
         }
     }
+
+    /// Sort key: (target line, phase). At one line, inserts before the
+    /// line come first, then the range op starting there, then inserts
+    /// after it; `BOF` sorts first, `EOF` last. Ops are sorted by this
+    /// key before streaming, so the patch may list them in any order.
+    fn sort_key(&self) -> (usize, u8) {
+        match self {
+            StreamOp::Swap { start, .. } | StreamOp::Delete { start, .. } => (*start, 1),
+            StreamOp::InsertAfter { line, .. } => (*line, 2),
+            StreamOp::InsertBefore { line, .. } => (*line, 0),
+            StreamOp::InsertBof { .. } => (0, 0),
+            StreamOp::InsertEof { .. } => (usize::MAX, 0),
+        }
+    }
+
+    /// First gap-boundary the op touches. Gap `g` sits after original
+    /// line `g` (gap 0 is the start of the file).
+    fn first_boundary(&self) -> usize {
+        match self {
+            StreamOp::Swap { start, .. } | StreamOp::Delete { start, .. } => start - 1,
+            StreamOp::InsertAfter { line, .. } => *line,
+            StreamOp::InsertBefore { line, .. } => line - 1,
+            StreamOp::InsertBof { .. } => 0,
+            StreamOp::InsertEof { .. } => usize::MAX,
+        }
+    }
+
+    /// Last gap-boundary the op touches.
+    fn last_boundary(&self, total: usize) -> usize {
+        match self {
+            StreamOp::Swap { end, .. } | StreamOp::Delete { end, .. } => *end,
+            StreamOp::InsertAfter { line, .. } => *line,
+            StreamOp::InsertBefore { line, .. } => line - 1,
+            StreamOp::InsertBof { .. } => 0,
+            StreamOp::InsertEof { .. } => total,
+        }
+    }
+
+    /// Range `[start, end]` for `Swap`/`Delete`, else `None`.
+    fn range(&self) -> Option<(usize, usize)> {
+        match self {
+            StreamOp::Swap { start, end, .. } | StreamOp::Delete { start, end, .. } => {
+                Some((*start, *end))
+            }
+            _ => None,
+        }
+    }
+
+    /// Anchor line an insert attaches to, else `None`.
+    fn insert_anchor(&self) -> Option<usize> {
+        match self {
+            StreamOp::InsertAfter { line, .. } | StreamOp::InsertBefore { line, .. } => {
+                Some(*line)
+            }
+            _ => None,
+        }
+    }
+
+    /// Pre-edit line where this op's new content starts: `BOF` → 1,
+    /// `Before(L)` → L, `After(L)` → L + 1, range → start, `EOF` →
+    /// `total` + 1.
+    fn pre_start(&self, total: usize) -> usize {
+        match self {
+            StreamOp::Swap { start, .. } | StreamOp::Delete { start, .. } => *start,
+            StreamOp::InsertAfter { line, .. } => line + 1,
+            StreamOp::InsertBefore { line, .. } => *line,
+            StreamOp::InsertBof { .. } => 1,
+            StreamOp::InsertEof { .. } => total + 1,
+        }
+    }
+
+    /// Inserted contents in new-file order, or `&[]` for pure deletes.
+    fn inserted_texts(&self) -> &[String] {
+        match self {
+            StreamOp::Swap { replacement, .. } => replacement,
+            StreamOp::InsertAfter { texts, .. }
+            | StreamOp::InsertBefore { texts, .. }
+            | StreamOp::InsertBof { texts }
+            | StreamOp::InsertEof { texts } => texts,
+            StreamOp::Delete { .. } => &[],
+        }
+    }
 }
 
-/// Recognise a single simple operation in `edits`, or `None` to fall
-/// back to the normal path. A `SWAP` lowers to replacement `Insert`s
-/// plus one `Delete` per consumed line; a `DEL` range to `Delete`s
-/// only; an `INS` to `Insert`s only — anything else (blocks, `CUT`/
-/// `PUT`, multi-op patches) is not streamable here.
-fn classify_stream_op(edits: &[Edit]) -> Option<StreamOp> {
-    if edits.is_empty() {
-        return None;
-    }
-    // One high-level operation only: every edit must share a line_num.
-    let first_line = match &edits[0] {
+fn edit_line_num(e: &Edit) -> usize {
+    match e {
         Edit::Insert { line_num, .. }
         | Edit::Delete { line_num, .. }
         | Edit::Block { line_num, .. }
         | Edit::Cut { line_num, .. }
         | Edit::Paste { line_num, .. } => *line_num,
-    };
-    if edits.iter().any(|e| {
-        let n = match e {
-            Edit::Insert { line_num, .. }
-            | Edit::Delete { line_num, .. }
-            | Edit::Block { line_num, .. }
-            | Edit::Cut { line_num, .. }
-            | Edit::Paste { line_num, .. } => *line_num,
-        };
-        n != first_line
-    }) {
+    }
+}
+
+/// Recognise a batch of simple operations in `edits`, or `None` to fall
+/// back to the normal path. Edits are grouped by patch-text line number
+/// (one high-level operation per line), each group classified on its
+/// own, then the ops are sorted into file order — the patch may list
+/// them in any order, since every target refers to the pre-edit file.
+/// Overlapping ranges, and inserts anchored inside a swapped/deleted
+/// range, are rejected: the normal path owns those cases.
+fn classify_stream_ops(edits: &[Edit]) -> Option<Vec<StreamOp>> {
+    if edits.is_empty() {
         return None;
     }
+    let mut groups: Vec<Vec<&Edit>> = Vec::new();
+    let mut group_lines: Vec<usize> = Vec::new();
+    for e in edits {
+        let n = edit_line_num(e);
+        match group_lines.iter().position(|g| *g == n) {
+            Some(i) => groups[i].push(e),
+            None => {
+                group_lines.push(n);
+                groups.push(vec![e]);
+            }
+        }
+    }
+    let mut ops = Vec::with_capacity(groups.len());
+    for g in &groups {
+        ops.push(classify_group(g)?);
+    }
+    ops.sort_by_key(|op| op.sort_key());
+    let mut ranges: Vec<(usize, usize)> = ops.iter().filter_map(|op| op.range()).collect();
+    ranges.sort_unstable();
+    for w in ranges.windows(2) {
+        if w[1].0 <= w[0].1 {
+            return None;
+        }
+    }
+    for op in &ops {
+        if let Some(anchor) = op.insert_anchor() {
+            if ranges.iter().any(|(s, e)| anchor >= *s && anchor <= *e) {
+                return None;
+            }
+        }
+    }
+    Some(ops)
+}
 
+/// Classify one high-level operation (all edits sharing one patch-text
+/// `line_num`) into a [`StreamOp`], or `None` to fall back to the
+/// normal path. A `SWAP` lowers to replacement `Insert`s plus one
+/// `Delete` per consumed line; a `DEL` range to `Delete`s only; an
+/// `INS` to `Insert`s only — anything else (blocks, `CUT`/`PUT`) is
+/// not streamable here.
+fn classify_group(edits: &[&Edit]) -> Option<StreamOp> {
     let mut inserts: Vec<&Edit> = Vec::new();
     let mut deletes: Vec<&Edit> = Vec::new();
-    for e in edits {
+    for e in edits.iter().copied() {
         match e {
             Edit::Insert { .. } => inserts.push(e),
             Edit::Delete { .. } => deletes.push(e),
@@ -360,17 +488,19 @@ impl<'a> Emitter<'a> {
     }
 }
 
-/// Stream `op` into an atomic temp file and verify the result by
+/// Stream `ops` into an atomic temp file and verify the result by
 /// re-hashing what landed on disk. Returns `(file_hash, new_line_count)`.
+/// Ops are pre-sorted into file order; the single pass applies each one
+/// at its pre-edit line (`BOF` first, `EOF` last).
 fn stream_write(
     path: &Path,
     fc: &FileContent,
-    op: &StreamOp,
+    ops: &[StreamOp],
     lines: &[&str],
     total: usize,
     trailing_after: bool,
 ) -> Result<(String, usize), HashlineError> {
-    let new_count = op.new_line_count(total);
+    let new_count = ops.iter().fold(total, |n, op| op.new_line_count(n));
     let digest: Cell<u64> = Cell::new(0);
     crate::commands::common::atomic_write_with_check(
         path,
@@ -380,64 +510,62 @@ fn stream_write(
                 hasher: Xxh3::new(),
                 first: true,
             };
+            let mut op_idx = 0usize;
+            let mut skip_until = 0usize; // lines below this were consumed by a range op
+            // Inserts at the start of the file.
+            while let Some(StreamOp::InsertBof { texts }) = ops.get(op_idx) {
+                for text in texts {
+                    em.emit(text)?;
+                }
+                op_idx += 1;
+            }
             for line_no in 1..=total {
-                let content = lines[line_no - 1];
-                match op {
-                    StreamOp::Swap {
-                        start,
-                        end,
-                        replacement,
-                        ..
-                    } => {
-                        if line_no >= *start && line_no <= *end {
-                            if line_no == *start {
+                if line_no < skip_until {
+                    continue;
+                }
+                // Inserts before this line.
+                while let Some(StreamOp::InsertBefore { line, texts }) = ops.get(op_idx) {
+                    if *line != line_no {
+                        break;
+                    }
+                    for text in texts {
+                        em.emit(text)?;
+                    }
+                    op_idx += 1;
+                }
+                // A range op starting here replaces or deletes the line(s).
+                if let Some(op) = ops.get(op_idx) {
+                    if let Some((start, end)) = op.range() {
+                        if start == line_no {
+                            if let StreamOp::Swap { replacement, .. } = op {
                                 for text in replacement {
                                     em.emit(text)?;
                                 }
                             }
+                            skip_until = end + 1;
+                            op_idx += 1;
                             continue;
-                        }
-                        em.emit(content)?;
-                    }
-                    StreamOp::Delete { start, end, .. } => {
-                        if line_no >= *start && line_no <= *end {
-                            continue;
-                        }
-                        em.emit(content)?;
-                    }
-                    StreamOp::InsertBefore { line, texts, .. } => {
-                        if line_no == *line {
-                            for text in texts {
-                                em.emit(text)?;
-                            }
-                        }
-                        em.emit(content)?;
-                    }
-                    StreamOp::InsertAfter { line, texts, .. } => {
-                        em.emit(content)?;
-                        if line_no == *line {
-                            for text in texts {
-                                em.emit(text)?;
-                            }
-                        }
-                    }
-                    StreamOp::InsertBof { texts } => {
-                        if line_no == 1 {
-                            for text in texts {
-                                em.emit(text)?;
-                            }
-                        }
-                        em.emit(content)?;
-                    }
-                    StreamOp::InsertEof { texts } => {
-                        em.emit(content)?;
-                        if line_no == total {
-                            for text in texts {
-                                em.emit(text)?;
-                            }
                         }
                     }
                 }
+                em.emit(lines[line_no - 1])?;
+                // Inserts after this line.
+                while let Some(StreamOp::InsertAfter { line, texts }) = ops.get(op_idx) {
+                    if *line != line_no {
+                        break;
+                    }
+                    for text in texts {
+                        em.emit(text)?;
+                    }
+                    op_idx += 1;
+                }
+            }
+            // Inserts at the end of the file.
+            while let Some(StreamOp::InsertEof { texts }) = ops.get(op_idx) {
+                for text in texts {
+                    em.emit(text)?;
+                }
+                op_idx += 1;
             }
             if trailing_after && new_count > 0 {
                 em.finish_newline()?;
@@ -484,64 +612,62 @@ fn changed_line(line: usize, content: &str) -> ChangedLine {
     }
 }
 
-fn changeset_for(op: &StreamOp, file_hash: String, new_count: usize) -> ChangeSet {
-    let (modified, inserted, deleted) = match op {
-        StreamOp::Swap {
-            start, replacement, ..
-        } => (
-            replacement
-                .iter()
-                .enumerate()
-                .map(|(i, text)| changed_line(start + i, text))
-                .collect(),
-            Vec::new(),
-            Vec::new(),
-        ),
-        StreamOp::Delete { start, end, .. } => (Vec::new(), Vec::new(), (*start..=*end).collect()),
-        StreamOp::InsertAfter { line, texts, .. } => (
-            Vec::new(),
-            texts
-                .iter()
-                .enumerate()
-                .map(|(i, text)| changed_line(line + 1 + i, text))
-                .collect(),
-            Vec::new(),
-        ),
-        StreamOp::InsertBefore { line, texts, .. } => (
-            Vec::new(),
-            texts
-                .iter()
-                .enumerate()
-                .map(|(i, text)| changed_line(line + i, text))
-                .collect(),
-            Vec::new(),
-        ),
-        StreamOp::InsertBof { texts } => (
-            Vec::new(),
-            texts
-                .iter()
-                .enumerate()
-                .map(|(i, text)| changed_line(1 + i, text))
-                .collect(),
-            Vec::new(),
-        ),
-        // InsertEof lines land at (new_count - texts.len() + 1 + i);
-        // they are filled in below, once new_count is known.
-        StreamOp::InsertEof { .. } => (Vec::new(), Vec::new(), Vec::new()),
-    };
-    // InsertEof lines land at (new_count - texts.len() + 1 + i); the
-    // placeholder above is replaced here.
-    let inserted = if let StreamOp::InsertEof { texts } = op {
-        texts
-            .iter()
-            .enumerate()
-            .map(|(i, text)| changed_line(new_count - texts.len() + 1 + i, text))
-            .collect()
-    } else {
-        inserted
-    };
+/// Append one op's deleted lines (pre-edit numbers, in order) and
+/// inserted contents (new-file order) to a segment's accumulators.
+fn collect_op<'a>(op: &'a StreamOp, deleted: &mut Vec<usize>, inserted: &mut Vec<&'a String>) {
+    if let Some((start, end)) = op.range() {
+        deleted.extend(start..=end);
+    }
+    inserted.extend(op.inserted_texts());
+}
+
+fn changeset_for(
+    ops: &[StreamOp],
+    file_hash: String,
+    new_count: usize,
+    total: usize,
+) -> ChangeSet {
+    // Group ops into segments: maximal runs with no untouched original
+    // line between them. Inside a segment the diff the normal path
+    // computes pairs deleted lines with inserted lines front-to-front
+    // (a delete run immediately followed by an insert run is a rewrite),
+    // so reproduce that pairing here instead of reporting every delete
+    // and insert separately — otherwise `DEL 10..12` + `INS.PRE 13`
+    // would report deleted [10, 11, 12] + inserted, where the normal
+    // path reports modified + deleted [12].
+    let mut modified = Vec::new();
+    let mut inserted = Vec::new();
+    let mut deleted = Vec::new();
+    let mut delta: isize = 0; // new - old line count from earlier segments
+    let mut i = 0usize;
+    while i < ops.len() {
+        let seg_pre_start = ops[i].pre_start(total);
+        let mut seg_deleted: Vec<usize> = Vec::new();
+        let mut seg_inserted: Vec<&String> = Vec::new();
+        let mut seg_last = ops[i].last_boundary(total);
+        collect_op(&ops[i], &mut seg_deleted, &mut seg_inserted);
+        let mut j = i + 1;
+        while j < ops.len() && ops[j].first_boundary() <= seg_last {
+            collect_op(&ops[j], &mut seg_deleted, &mut seg_inserted);
+            seg_last = seg_last.max(ops[j].last_boundary(total));
+            j += 1;
+        }
+        let seg_post_start = (seg_pre_start as isize + delta) as usize;
+        let paired = seg_deleted.len().min(seg_inserted.len());
+        for (k, text) in seg_inserted.iter().enumerate() {
+            let row = changed_line(seg_post_start + k, text);
+            if k < paired {
+                modified.push(row);
+            } else {
+                inserted.push(row);
+            }
+        }
+        deleted.extend(seg_deleted.into_iter().skip(paired));
+        delta += seg_inserted.len() as isize - seg_deleted.len() as isize;
+        i = j;
+    }
     ChangeSet {
-        edits_applied: 1,
+        edits_applied: ops.len(),
         modified,
         inserted,
         deleted,
@@ -586,23 +712,25 @@ pub(crate) fn try_stream_patch<W: Write, E: Write>(
     if total < STREAM_PATCH_MIN_LINES {
         return Ok(None);
     }
-    let Some(op) = classify_stream_op(edits) else {
+    let Some(ops) = classify_stream_ops(edits) else {
         return Ok(None);
     };
-    if !op_in_range(&op, total) || !anchor_hashes_match(&lines, &op) {
-        return Ok(None);
+    for op in &ops {
+        if !op_in_range(op, total) || !anchor_hashes_match(&lines, op) {
+            return Ok(None);
+        }
     }
-    let new_count = op.new_line_count(total);
+    let new_count = ops.iter().fold(total, |n, op| op.new_line_count(n));
     let trailing_after = crate::commands::patch::effective_trailing_newline(
         edits,
         total,
         fc.trailing_newline,
         new_count > 0,
     );
-    let (file_hash, new_count) = stream_write(&cmd.file, fc, &op, &lines, total, trailing_after)?;
+    let (file_hash, new_count) = stream_write(&cmd.file, fc, &ops, &lines, total, trailing_after)?;
     #[cfg(test)]
     STREAM_PATCH_TAKEN.store(true, std::sync::atomic::Ordering::SeqCst);
-    Ok(Some(changeset_for(&op, file_hash, new_count)))
+    Ok(Some(changeset_for(&ops, file_hash, new_count, total)))
 }
 
 #[cfg(test)]
