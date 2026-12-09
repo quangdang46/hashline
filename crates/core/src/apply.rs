@@ -68,8 +68,7 @@ where
 
     // Check for boundary echo: payload's last line matches content just below range
     if end_line < visible
-        && line_at(end_line + 1)
-            .is_some_and(|below| payload.last().is_some_and(|p| p == below))
+        && line_at(end_line + 1).is_some_and(|below| payload.last().is_some_and(|p| p == below))
     {
         warnings.push(
             "Boundary echo detected: last payload line duplicates the line below the range. \
@@ -166,8 +165,7 @@ where
 
     // Detect trailing edge duplicate (payload.last == line below range).
     let trailing = if end_line < visible
-        && line_at(end_line + 1)
-            .is_some_and(|below| payload.last().is_some_and(|p| p == below))
+        && line_at(end_line + 1).is_some_and(|below| payload.last().is_some_and(|p| p == below))
     {
         1
     } else {
