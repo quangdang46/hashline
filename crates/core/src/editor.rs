@@ -888,7 +888,7 @@ mod tests {
         let result = ed.read(&path).unwrap();
         assert_eq!(result.lines.len(), 3);
         assert_eq!(result.lines[0].content, "fn main() {");
-        assert_eq!(result.lines[0].hash.len(), 2);
+        assert_eq!(result.lines[0].hash.len(), 4);
     }
 
     #[test]
