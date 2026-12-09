@@ -1556,20 +1556,25 @@ mod tests {
         std::fs::write(&path, content).unwrap();
         let fc = FileContent::load(&path).unwrap();
         let (edits, _, _, _) = parse_patch(patch_text);
-        let orig_line_count = if content.is_empty() {
+        // Mirror production (`split_normalized`): the diff is over
+        // normalized text, so split `fc.normalized`, not the raw
+        // content — splitting raw CRLF content keeps a '\r' on every
+        // unchanged line and the diff explodes to the whole file.
+        let normalized = &fc.normalized;
+        let orig_line_count = if normalized.is_empty() {
             0
         } else {
-            let mut parts: Vec<&str> = content.split('\n').collect();
-            if content.ends_with('\n') {
+            let mut parts: Vec<&str> = normalized.split('\n').collect();
+            if normalized.ends_with('\n') {
                 parts.pop();
             }
             parts.len()
         };
-        let mut lines: Vec<String> = if content.is_empty() {
+        let mut lines: Vec<String> = if normalized.is_empty() {
             Vec::new()
         } else {
-            let mut parts: Vec<&str> = content.split('\n').collect();
-            if content.ends_with('\n') {
+            let mut parts: Vec<&str> = normalized.split('\n').collect();
+            if normalized.ends_with('\n') {
                 parts.pop();
             }
             parts.iter().map(|s| s.to_string()).collect()
@@ -2924,8 +2929,12 @@ mod tests {
         assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
         assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
         assert_eq!(cs.updated_anchors.len(), 151);
-        assert_eq!(cs.updated_anchors[99].content, "replaced 100");
+        // INS.POST 50 shifts the swap down one line: old line 100
+        // lands on new line 101 (index 100); new line 100 is old line 99.
+        assert_eq!(cs.updated_anchors[99].content, "line 99");
         assert_eq!(cs.updated_anchors[99].line, 100);
+        assert_eq!(cs.updated_anchors[100].content, "replaced 100");
+        assert_eq!(cs.updated_anchors[100].line, 101);
         assert_eq!(cs.updated_anchors[50].content, "after50");
         assert_eq!(cs.updated_anchors[50].line, 51);
         let fc = FileContent::load(&path).unwrap();
