@@ -164,8 +164,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
         std::fs::write(&path, content).unwrap();
+        run_read_path(&path, range, offset, limit, json)
+    }
+
+    fn run_read_path(
+        path: &std::path::Path,
+        range: Option<&str>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+        json: bool,
+    ) -> String {
         let cmd = crate::cli::ReadCmd {
-            file: path,
+            file: path.to_path_buf(),
             json,
             no_cache: false,
             range: range.map(|s| s.to_string()),
@@ -261,8 +271,11 @@ mod tests {
         // Windowed hashing must agree with a full read: same line
         // numbers, same hashes, no phantom trailing line.
         let content = "alpha\nbeta\ngamma\ndelta\n";
-        let full = run_read(content, None, None, None, false);
-        let ranged = run_read(content, Some("2..3"), None, None, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, content).unwrap();
+        let full = run_read_path(&path, None, None, None, false);
+        let ranged = run_read_path(&path, Some("2..3"), None, None, false);
         let full_lines: Vec<&str> = full.lines().collect();
         assert_eq!(full_lines[0], ranged.lines().next().unwrap()); // same header
         assert_eq!(ranged.lines().count(), 3); // header + 2 lines
