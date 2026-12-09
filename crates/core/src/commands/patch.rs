@@ -55,7 +55,16 @@ pub fn run<W: Write, E: Write>(
 
     let fc = FileContent::load(&cmd.file)?;
     let text = &fc.normalized;
-    let (edits, warnings, file_op, aborted) = parse_patch(&patch_content);
+    // Structured JSON input (refs #133) lowers to the same `Edit`s as the
+    // text DSL, so everything downstream — strict gate, streaming
+    // fast-path, applier, output — is shared. File ops and abort markers
+    // do not exist in JSON: `file_op` is None and `aborted` is false.
+    let (edits, warnings, file_op, aborted) = if cmd.input_format == crate::cli::InputFormat::Json {
+        let (edits, warnings) = crate::commands::json_patch::parse_json_patch(&patch_content)?;
+        (edits, warnings, None, false)
+    } else {
+        parse_patch(&patch_content)
+    };
 
     // Surface parser warnings even when no edits were produced so callers
     // can tell a syntactically-broken patch from an empty one.
