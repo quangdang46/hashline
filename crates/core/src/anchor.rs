@@ -480,7 +480,12 @@ mod tests {
 
     #[test]
     fn test_parse_unqualified() {
-        assert_eq!(parse_anchor("f1").unwrap(), Anchor::Hash { short: AnchorHash::v1(0xf1) });
+        assert_eq!(
+            parse_anchor("f1").unwrap(),
+            Anchor::Hash {
+                short: AnchorHash::v1(0xf1)
+            }
+        );
     }
 
     #[test]
@@ -578,7 +583,13 @@ mod tests {
     #[test]
     fn test_resolve_not_found() {
         let fc = make_fc("alpha\nbeta\n");
-        let error = resolve(&Anchor::Hash { short: AnchorHash::v1(0xff) }, &fc).unwrap_err();
+        let error = resolve(
+            &Anchor::Hash {
+                short: AnchorHash::v1(0xff),
+            },
+            &fc,
+        )
+        .unwrap_err();
         assert!(matches!(error, HashlineError::HashNotFound { .. }));
     }
 
