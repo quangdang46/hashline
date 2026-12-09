@@ -62,6 +62,12 @@ const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 /// guard owns the lock for exactly the load → apply → write → verify
 /// window of a patch, and any early return (including `?` on error)
 /// unlocks.
+///
+/// `Debug` is derived (not hand-written) so the derived impl reads
+/// `inner`: the field exists to own the lock, and the derive is what
+/// keeps it from looking dead to the compiler. Tests also rely on
+/// `FileLock: Debug` for `Result::unwrap_err`.
+#[derive(Debug)]
 pub struct FileLock {
     inner: imp::Inner,
 }
@@ -123,6 +129,7 @@ mod imp {
 
     use crate::error::HashlineError;
 
+    #[derive(Debug)]
     pub struct Inner {
         file: File,
     }
@@ -180,6 +187,7 @@ mod imp {
 
     use crate::error::HashlineError;
 
+    #[derive(Debug)]
     pub struct Inner {
         lock_path: PathBuf,
         token: String,
