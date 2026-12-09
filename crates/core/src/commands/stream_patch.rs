@@ -165,9 +165,7 @@ impl StreamOp {
     /// Anchor line an insert attaches to, else `None`.
     fn insert_anchor(&self) -> Option<usize> {
         match self {
-            StreamOp::InsertAfter { line, .. } | StreamOp::InsertBefore { line, .. } => {
-                Some(*line)
-            }
+            StreamOp::InsertAfter { line, .. } | StreamOp::InsertBefore { line, .. } => Some(*line),
             _ => None,
         }
     }
@@ -621,12 +619,7 @@ fn collect_op<'a>(op: &'a StreamOp, deleted: &mut Vec<usize>, inserted: &mut Vec
     inserted.extend(op.inserted_texts());
 }
 
-fn changeset_for(
-    ops: &[StreamOp],
-    file_hash: String,
-    new_count: usize,
-    total: usize,
-) -> ChangeSet {
+fn changeset_for(ops: &[StreamOp], file_hash: String, new_count: usize, total: usize) -> ChangeSet {
     // Group ops into segments: maximal runs with no untouched original
     // line between them. Inside a segment the diff the normal path
     // computes pairs deleted lines with inserted lines front-to-front
@@ -883,14 +876,8 @@ mod tests {
         let (edits, _, _, _) = parse_patch("SWAP 2:\n+a\nSWAP 5:\n+b");
         let ops = classify_stream_ops(&edits).unwrap();
         assert_eq!(ops.len(), 2);
-        assert!(matches!(
-            ops[0],
-            super::StreamOp::Swap { start: 2, .. }
-        ));
-        assert!(matches!(
-            ops[1],
-            super::StreamOp::Swap { start: 5, .. }
-        ));
+        assert!(matches!(ops[0], super::StreamOp::Swap { start: 2, .. }));
+        assert!(matches!(ops[1], super::StreamOp::Swap { start: 5, .. }));
         // 2 replacements for 1 deleted line: not 1-for-1.
         let (edits, _, _, _) = parse_patch("SWAP 2:\n+a\n+b");
         assert!(classify_stream_ops(&edits).is_none());
@@ -1243,5 +1230,4 @@ mod tests {
         assert!(!taken);
         assert_eq!(after, content);
     }
-
 }
