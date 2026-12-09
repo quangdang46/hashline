@@ -14,6 +14,9 @@ Format: grouped by release tag (newest first). `Thanks` credits non-maintainer c
 
 ## [Unreleased]
 
+### Changed
+- **Streaming patch fast-path now handles multi-op batches** — a patch with several simple operations (1-for-1 `SWAP`s, contiguous `DEL` ranges, `INS` at one anchor each) streams through the file in a single pass instead of falling back to the clone/hash/join path. Ops are sorted into file order first (the patch may list them in any order), each anchor hash is verified exactly at its pre-edit line, and the write stays atomic (temp file + fsync + rename) with streaming xxh3 + post-write re-hash verification. The reported changeset reproduces the normal path's diff-based classification: delete+insert runs that touch report as `modified`, so `DEL 10..12` + `INS.PRE 13` reports 2 modified + deleted `[12]`.
+
 ### Added
 - **MCP `search` and `verify` tools** — the MCP server now exposes all 8 tools: `search` finds lines by substring/regex and returns their `N:hhhh` anchors without a full read; `verify` checks anchors are still fresh before patching and reports stale/missing as a failed result after the full report. Both share the CLI's pure core, so text/JSON shapes match the commands.
 - **`hashline stats <file> [--json]`** — cheap file facts (`line_count`, bytes, newline style, BOM, trailing newline) with no per-line hashing; the `tests/performance.rs` envelope for it (10k lines under 120ms) now has a command to measure.
