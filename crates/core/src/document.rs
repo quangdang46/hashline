@@ -173,6 +173,7 @@ impl FileContent {
             .map(|line| LineEntry {
                 content: line.to_string(),
                 short_hash: 0,
+                short_hash16: 0,
             })
             .collect()
     }
@@ -189,6 +190,7 @@ impl FileContent {
                 // disambiguate; content lines keep the plain hash. 1-based line
                 // number matches the read/patch anchor convention.
                 short_hash: hash::short_hash_value_indexed(line, i + 1),
+                short_hash16: hash::short_hash_value16_indexed(line, i + 1),
             })
             .collect()
     }
@@ -222,10 +224,10 @@ impl FileContent {
         let base = n / workers;
         let extra = n % workers; // first `extra` workers get one more line
 
-        let mut hashes = vec![0u8; n];
+        let mut hashes = vec![0u16; n];
         std::thread::scope(|s| {
             let mut line_rest: &[&str] = lines;
-            let mut hash_rest: &mut [u8] = &mut hashes;
+            let mut hash_rest: &mut [u16] = &mut hashes;
             let mut line_offset = 0usize; // 0-based index of range start
             for w in 0..workers {
                 let count = base + usize::from(w < extra);
@@ -240,7 +242,7 @@ impl FileContent {
                     for (j, (&line, slot)) in
                         line_chunk.iter().zip(hash_chunk.iter_mut()).enumerate()
                     {
-                        *slot = hash::short_hash_value_indexed(line, first_line_no + j);
+                        *slot = hash::short_hash_value16_indexed(line, first_line_no + j);
                     }
                 });
             }
@@ -249,9 +251,10 @@ impl FileContent {
         lines
             .iter()
             .zip(hashes)
-            .map(|(&line, short_hash)| LineEntry {
+            .map(|(&line, short_hash16)| LineEntry {
                 content: line.to_string(),
-                short_hash,
+                short_hash: short_hash16 as u8,
+                short_hash16,
             })
             .collect()
     }
@@ -279,6 +282,10 @@ impl FileContent {
 pub struct LineEntry {
     pub content: String,
     pub short_hash: u8,
+    /// 16-bit anchor hash (v2): low 16 bits of the same xxh32. The 8-bit
+    /// `short_hash` is its low byte. Zeroed alongside `short_hash` by
+    /// `lines_without_hashes`.
+    pub short_hash16: u16,
 }
 
 // ---------------------------------------------------------------------------
@@ -495,6 +502,7 @@ mod tests {
             .map(|(i, line)| LineEntry {
                 content: line.to_string(),
                 short_hash: hash::short_hash_value_indexed(line, i + 1),
+                short_hash16: hash::short_hash_value16_indexed(line, i + 1),
             })
             .collect()
     }

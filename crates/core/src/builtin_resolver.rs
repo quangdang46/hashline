@@ -73,6 +73,7 @@ fn text_to_entries(text: &str) -> Vec<LineEntry> {
         .map(|s| LineEntry {
             content: s.to_string(),
             short_hash: crate::hash::short_hash_value(s),
+            short_hash16: crate::hash::short_hash_value16(s),
         })
         .collect()
 }
@@ -1971,6 +1972,7 @@ mod tests {
             .map(|s| LineEntry {
                 content: s.to_string(),
                 short_hash: 0,
+                short_hash16: 0,
             })
             .collect()
     }

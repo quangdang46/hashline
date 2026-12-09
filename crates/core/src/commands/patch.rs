@@ -868,6 +868,7 @@ pub fn apply_edits_pure(
             .map(|(i, s)| crate::document::LineEntry {
                 content: s.to_string(),
                 short_hash: crate::hash::short_hash_value_indexed(s, i + 1),
+                short_hash16: crate::hash::short_hash_value16_indexed(s, i + 1),
             })
             .collect()
     };
@@ -1442,20 +1443,16 @@ pub fn apply_edits_with_clipboard(
                 }
                 if let Some(expected) = expected_hash {
                     let anchor_index = anchor_line.wrapping_sub(1);
-                    if anchor_index < orig_len && *expected != entries[anchor_index].short_hash {
+                    if anchor_index < orig_len
+                        && !expected.matches(entries[anchor_index].short_hash16)
+                    {
                         return Err(HashlineError::StaleAnchor {
-                            anchor: format!(
-                                "{}:{}",
-                                anchor_line,
-                                crate::hash::format_short_hash(*expected)
-                            )
-                            .into(),
+                            anchor: format!("{}:{}", anchor_line, expected.render()).into(),
                             line: anchor_line,
-                            expected: crate::hash::format_short_hash(*expected).into(),
-                            actual: crate::hash::format_short_hash(
-                                entries[anchor_index].short_hash,
-                            )
-                            .into(),
+                            expected: expected.render().into(),
+                            actual: expected
+                                .render_actual(entries[anchor_index].short_hash16)
+                                .into(),
                             path: path.display().to_string().into(),
                             relocated_suffix: String::new().into(),
                         });
@@ -1504,21 +1501,16 @@ pub fn apply_edits_with_clipboard(
                             if let Some(expected) = expected_hash {
                                 let anchor_index = anchor.line.wrapping_sub(1);
                                 if anchor_index < orig_len
-                                    && *expected != entries[anchor_index].short_hash
+                                    && !expected.matches(entries[anchor_index].short_hash16)
                                 {
                                     return Err(HashlineError::StaleAnchor {
-                                        anchor: format!(
-                                            "{}:{}",
-                                            anchor.line,
-                                            crate::hash::format_short_hash(*expected)
-                                        )
-                                        .into(),
+                                        anchor: format!("{}:{}", anchor.line, expected.render())
+                                            .into(),
                                         line: anchor.line,
-                                        expected: crate::hash::format_short_hash(*expected).into(),
-                                        actual: crate::hash::format_short_hash(
-                                            entries[anchor_index].short_hash,
-                                        )
-                                        .into(),
+                                        expected: expected.render().into(),
+                                        actual: expected
+                                            .render_actual(entries[anchor_index].short_hash16)
+                                            .into(),
                                         path: path.display().to_string().into(),
                                         relocated_suffix: String::new().into(),
                                     });
@@ -1616,21 +1608,16 @@ pub fn apply_edits_with_clipboard(
                             if let Some(expected) = expected_hash {
                                 let anchor_index = anchor.line.wrapping_sub(1);
                                 if anchor_index < orig_len
-                                    && *expected != entries[anchor_index].short_hash
+                                    && !expected.matches(entries[anchor_index].short_hash16)
                                 {
                                     return Err(HashlineError::StaleAnchor {
-                                        anchor: format!(
-                                            "{}:{}",
-                                            anchor.line,
-                                            crate::hash::format_short_hash(*expected)
-                                        )
-                                        .into(),
+                                        anchor: format!("{}:{}", anchor.line, expected.render())
+                                            .into(),
                                         line: anchor.line,
-                                        expected: crate::hash::format_short_hash(*expected).into(),
-                                        actual: crate::hash::format_short_hash(
-                                            entries[anchor_index].short_hash,
-                                        )
-                                        .into(),
+                                        expected: expected.render().into(),
+                                        actual: expected
+                                            .render_actual(entries[anchor_index].short_hash16)
+                                            .into(),
                                         path: path.display().to_string().into(),
                                         relocated_suffix: String::new().into(),
                                     });
@@ -1705,20 +1692,16 @@ pub fn apply_edits_with_clipboard(
                     (cursor, expected_hash)
                 {
                     let anchor_index = a.line.wrapping_sub(1);
-                    if anchor_index < orig_len && *expected != entries[anchor_index].short_hash {
+                    if anchor_index < orig_len
+                        && !expected.matches(entries[anchor_index].short_hash16)
+                    {
                         return Err(HashlineError::StaleAnchor {
-                            anchor: format!(
-                                "{}:{}",
-                                a.line,
-                                crate::hash::format_short_hash(*expected)
-                            )
-                            .into(),
+                            anchor: format!("{}:{}", a.line, expected.render()).into(),
                             line: a.line,
-                            expected: crate::hash::format_short_hash(*expected).into(),
-                            actual: crate::hash::format_short_hash(
-                                entries[anchor_index].short_hash,
-                            )
-                            .into(),
+                            expected: expected.render().into(),
+                            actual: expected
+                                .render_actual(entries[anchor_index].short_hash16)
+                                .into(),
                             path: path.display().to_string().into(),
                             relocated_suffix: String::new().into(),
                         });
@@ -1758,20 +1741,16 @@ pub fn apply_edits_with_clipboard(
                 // Hash validation on the first anchor line, like DEL.
                 if let Some(expected) = expected_hash {
                     let anchor_index = start_line.wrapping_sub(1);
-                    if anchor_index < orig_len && *expected != entries[anchor_index].short_hash {
+                    if anchor_index < orig_len
+                        && !expected.matches(entries[anchor_index].short_hash16)
+                    {
                         return Err(HashlineError::StaleAnchor {
-                            anchor: format!(
-                                "{}:{}",
-                                start_line,
-                                crate::hash::format_short_hash(*expected)
-                            )
-                            .into(),
+                            anchor: format!("{}:{}", start_line, expected.render()).into(),
                             line: start_line,
-                            expected: crate::hash::format_short_hash(*expected).into(),
-                            actual: crate::hash::format_short_hash(
-                                entries[anchor_index].short_hash,
-                            )
-                            .into(),
+                            expected: expected.render().into(),
+                            actual: expected
+                                .render_actual(entries[anchor_index].short_hash16)
+                                .into(),
                             path: path.display().to_string().into(),
                             relocated_suffix: String::new().into(),
                         });
@@ -1885,17 +1864,14 @@ pub fn apply_edits_with_clipboard(
                 // (Bug #89-2: validate block-anchor hash just like line ops)
                 if let Some(expected) = expected_hash {
                     let anchor_idx = line_no.wrapping_sub(1);
-                    if anchor_idx < orig_len && *expected != entries[anchor_idx].short_hash {
+                    if anchor_idx < orig_len && !expected.matches(entries[anchor_idx].short_hash16)
+                    {
                         return Err(HashlineError::StaleAnchor {
-                            anchor: format!(
-                                "{}:{}",
-                                line_no,
-                                crate::hash::format_short_hash(*expected)
-                            )
-                            .into(),
+                            anchor: format!("{}:{}", line_no, expected.render()).into(),
                             line: line_no,
-                            expected: crate::hash::format_short_hash(*expected).into(),
-                            actual: crate::hash::format_short_hash(entries[anchor_idx].short_hash)
+                            expected: expected.render().into(),
+                            actual: expected
+                                .render_actual(entries[anchor_idx].short_hash16)
                                 .into(),
                             path: path.display().to_string().into(),
                             relocated_suffix: String::new().into(),
@@ -2056,6 +2032,7 @@ mod tests {
             .map(|s| crate::document::LineEntry {
                 content: s.clone(),
                 short_hash: crate::hash::short_hash_value(s),
+                short_hash16: crate::hash::short_hash_value16(s),
             })
             .collect();
         apply_edits(
@@ -2080,6 +2057,7 @@ mod tests {
             .enumerate()
             .map(|(i, content)| crate::document::LineEntry {
                 short_hash: crate::hash::short_hash_value_indexed(&content, i + 1),
+                short_hash16: crate::hash::short_hash_value16_indexed(&content, i + 1),
                 content,
             })
             .collect();
@@ -2304,7 +2282,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(anchor.line, 2);
-                assert_eq!(*expected_hash, Some(0x67));
+                assert_eq!(*expected_hash, Some(crate::hash::AnchorHash::v1(0x67)));
             }
             other => panic!("expected Delete, got {other:?}"),
         }
@@ -2369,6 +2347,7 @@ mod tests {
             .map(|s| crate::document::LineEntry {
                 content: s.clone(),
                 short_hash: crate::hash::short_hash_value(s),
+                short_hash16: crate::hash::short_hash_value16(s),
             })
             .collect();
         apply_edits(
@@ -3332,6 +3311,7 @@ mod tests {
             .map(|s| crate::document::LineEntry {
                 content: s.clone(),
                 short_hash: crate::hash::short_hash_value(s),
+                short_hash16: crate::hash::short_hash_value16(s),
             })
             .collect();
         apply_edits_tracked(
@@ -3716,6 +3696,7 @@ mod tests {
             .map(|(i, s)| crate::document::LineEntry {
                 content: s.clone(),
                 short_hash: crate::hash::short_hash_value_indexed(s, i + 1),
+                short_hash16: crate::hash::short_hash_value16_indexed(s, i + 1),
             })
             .collect();
         let cs = apply_edits_tracked(
@@ -4168,6 +4149,7 @@ mod tests {
                     .map(|(i, s)| crate::document::LineEntry {
                         content: s.clone(),
                         short_hash: crate::hash::short_hash_value_indexed(s, i + 1),
+                        short_hash16: crate::hash::short_hash_value16_indexed(s, i + 1),
                     })
                     .collect();
                 let err = apply_edits(&mut lines, &entries, Path::new("fuzz.txt"), &edits)

@@ -7,6 +7,7 @@
 //! +literal new line
 //! ```
 
+use crate::hash::AnchorHash;
 use crate::messages::{ABORT_MARKER, BEGIN_PATCH_MARKER, END_OF_FILE_MARKER, END_PATCH_MARKER};
 use crate::patch_format::{
     HL_CUT_KEYWORD, HL_DELETE_BLOCK_KEYWORD, HL_DELETE_KEYWORD, HL_FILE_HASH_LENGTH,
@@ -139,7 +140,7 @@ pub fn scan_line_number(bytes: &[u8], index: usize, end: usize) -> Option<Number
 struct RangeScan {
     range: ParsedRange,
     next_index: usize,
-    hash: Option<u8>,
+    hash: Option<AnchorHash>,
 }
 
 fn scan_range_separator(bytes: &[u8], index: usize, end: usize) -> Option<usize> {
@@ -239,15 +240,15 @@ fn scan_header_range(
 /// Hunk operation target type.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BlockTarget {
-    Replace(ParsedRange, Option<u8>),
-    Block(Anchor, Option<u8>),
-    Delete(ParsedRange, Option<u8>),
-    DeleteBlock(Anchor, Option<u8>),
-    InsertBefore(Anchor, Option<u8>),
-    InsertAfter(Anchor, Option<u8>),
-    InsertAfterBlock(Anchor, Option<u8>),
-    InsertBeforeBlock(Anchor, Option<u8>),
-    Cut(ParsedRange, Option<u8>, Option<String>),
+    Replace(ParsedRange, Option<AnchorHash>),
+    Block(Anchor, Option<AnchorHash>),
+    Delete(ParsedRange, Option<AnchorHash>),
+    DeleteBlock(Anchor, Option<AnchorHash>),
+    InsertBefore(Anchor, Option<AnchorHash>),
+    InsertAfter(Anchor, Option<AnchorHash>),
+    InsertAfterBlock(Anchor, Option<AnchorHash>),
+    InsertBeforeBlock(Anchor, Option<AnchorHash>),
+    Cut(ParsedRange, Option<AnchorHash>, Option<String>),
     Paste(Cursor, Option<String>),
     Bof,
     Eof,
@@ -305,8 +306,9 @@ fn hex_val(b: u8) -> u8 {
 struct HashSuffix {
     /// Index just past the consumed hash suffix (whitespace skipped).
     next: usize,
-    /// The parsed 1-byte hash, when a valid suffix was present.
-    hash: Option<u8>,
+    /// The parsed anchor hash (v1 8-bit or v2 16-bit), when a valid
+    /// suffix was present.
+    hash: Option<AnchorHash>,
     /// True when a `:` followed the line number but what came after was
     /// not a valid 1-2 hex-digit hash. Callers must reject the operation:
     /// accepting it would silently disable the stale-anchor check.
@@ -324,9 +326,10 @@ fn consume_with_hash(bytes: &[u8], index: usize, end: usize) -> HashSuffix {
         };
     }
     // After `N:` only whitespace then end-of-line (no hash), or a 1-2
-    // hex-digit hash is valid. Anything else (`:zz`, `:abc`, `: +text`)
-    // is a malformed hash — report it so the op is rejected instead of
-    // silently applying with the stale-anchor check disabled.
+    // hex-digit hash (v1) or exactly 4 hex digits (v2) is valid. Anything
+    // else (`:zz`, `:abc`, `: +text`) is a malformed hash — report it so
+    // the op is rejected instead of silently applying with the
+    // stale-anchor check disabled.
     let after = skip_whitespace(bytes, cursor + 1, end);
     if after >= end {
         return HashSuffix {
@@ -358,19 +361,28 @@ fn consume_with_hash(bytes: &[u8], index: usize, end: usize) -> HashSuffix {
     while run_end < end && is_hex_digit_code(bytes[run_end]) {
         run_end += 1;
     }
-    // Anchor hashes are exactly 1-2 hex digits; a longer run means the
-    // "hash" would be silently truncated (e.g. `SWAP 5:abc` → `ab`).
-    if run_end - after > 2 {
+    // Anchor hashes are 1-2 hex digits (v1, 8-bit) or exactly 4 hex digits
+    // (v2, 16-bit). A 3-digit run (or 5+) would be silently truncated
+    // (e.g. `SWAP 5:abc` → `ab`), so it stays malformed.
+    let len = run_end - after;
+    if len != 1 && len != 2 && len != 4 {
         return HashSuffix {
             next: run_end,
             hash: None,
             malformed: true,
         };
     }
-    let hash_byte = if run_end - after == 2 {
-        (hex_val(bytes[after]) << 4) | hex_val(bytes[after + 1])
+    let hash = if len == 4 {
+        AnchorHash::v2(
+            ((hex_val(bytes[after]) as u16) << 12)
+                | ((hex_val(bytes[after + 1]) as u16) << 8)
+                | ((hex_val(bytes[after + 2]) as u16) << 4)
+                | (hex_val(bytes[after + 3]) as u16),
+        )
+    } else if len == 2 {
+        AnchorHash::v1((hex_val(bytes[after]) << 4) | hex_val(bytes[after + 1]))
     } else {
-        hex_val(bytes[after])
+        AnchorHash::v1(hex_val(bytes[after]))
     };
     let mut next = run_end;
     if next < end && bytes[next] == CHAR_COLON {
@@ -378,7 +390,7 @@ fn consume_with_hash(bytes: &[u8], index: usize, end: usize) -> HashSuffix {
     }
     HashSuffix {
         next: skip_whitespace(bytes, next, end),
-        hash: Some(hash_byte),
+        hash: Some(hash),
         malformed: false,
     }
 }
@@ -932,20 +944,20 @@ fn scan_hunk(line: &str) -> Option<(BlockTarget, usize)> {
 }
 
 /// True when the bare payload starting at `start` begins with a `HH:`-shaped
-/// fragment — 1-2 hex digits immediately followed by `:`. This is the
-/// signature of a second anchor suffix glued onto the header
-/// (`SWAP 2:89:89:`), which must be rejected rather than applied as content.
-/// A payload like `89` (no colon) or `cafe:` (4+ hex digits) is left alone —
-/// it does not match the `N:HH:` anchor grammar.
+/// fragment — 1-2 hex digits (v1) or 4 hex digits (v2) immediately followed
+/// by `:`. This is the signature of a second anchor suffix glued onto the
+/// header (`SWAP 2:89:89:`), which must be rejected rather than applied as
+/// content. A payload like `89` (no colon) or `cafe12:` (5+ hex digits) is
+/// left alone — it does not match the `N:HH:` anchor grammar.
 fn bare_payload_looks_like_anchor_fragment(bytes: &[u8], start: usize, end: usize) -> bool {
     let mut i = start;
     let mut digits = 0usize;
-    while i < end && digits < 3 && is_hex_digit_code(bytes[i]) {
+    while i < end && digits < 5 && is_hex_digit_code(bytes[i]) {
         i += 1;
         digits += 1;
     }
-    // Exactly 1-2 hex digits then a colon.
-    (1..=2).contains(&digits) && i < end && bytes[i] == CHAR_COLON
+    // Exactly 1-2 (v1) or 4 (v2) hex digits then a colon.
+    ((1..=2).contains(&digits) || digits == 4) && i < end && bytes[i] == CHAR_COLON
 }
 
 pub(crate) fn try_parse_hunk_header(line: &str) -> Option<BlockTarget> {
@@ -1511,7 +1523,7 @@ mod tests {
             BlockTarget::Cut(range, hash, register) => {
                 assert_eq!(range.start.line, 2);
                 assert_eq!(range.end.line, 2);
-                assert_eq!(hash, Some(0xab));
+                assert_eq!(hash, Some(AnchorHash::v1(0xab)));
                 assert_eq!(register.as_deref(), Some("fn"));
             }
             other => panic!("expected Cut, got {other:?}"),
@@ -1592,8 +1604,20 @@ mod tests {
         // `SWAP 5:abc` used to truncate the hash to `ab`.
         let t = classify_line("SWAP 5:abc", 1);
         assert!(!matches!(t, Token::OpBlock { .. }), "got {t:?}");
-        let t = classify_line("SWAP 5:abcd:", 1);
+        // 5 hex digits are still overlong — neither v1 (2) nor v2 (4).
+        let t = classify_line("SWAP 5:abcde:", 1);
         assert!(!matches!(t, Token::OpBlock { .. }), "got {t:?}");
+    }
+
+    #[test]
+    fn four_hex_hash_parses_as_v2() {
+        // `SWAP 5:abcd:` is a valid v2 (16-bit) anchor now.
+        match classify_op("SWAP 5:abcd:") {
+            BlockTarget::Replace(_, hash) => {
+                assert_eq!(hash, Some(AnchorHash::v2(0xabcd)));
+            }
+            other => panic!("expected Replace, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1601,12 +1625,12 @@ mod tests {
         match classify_op("SWAP 2:67:") {
             BlockTarget::Replace(range, hash) => {
                 assert_eq!(range.start.line, 2);
-                assert_eq!(hash, Some(0x67));
+                assert_eq!(hash, Some(AnchorHash::v1(0x67)));
             }
             other => panic!("expected Replace, got {other:?}"),
         }
         match classify_op("SWAP 2:6:") {
-            BlockTarget::Replace(_, hash) => assert_eq!(hash, Some(0x06)),
+            BlockTarget::Replace(_, hash) => assert_eq!(hash, Some(AnchorHash::v1(0x06))),
             other => panic!("expected Replace, got {other:?}"),
         }
         match classify_op("SWAP 2:") {
@@ -1622,8 +1646,8 @@ mod tests {
             BlockTarget::Delete(range, hash) => {
                 assert_eq!(range.start.line, 2);
                 assert_eq!(range.end.line, 4);
-                assert_eq!(hash, Some(0xd4));
-                assert_eq!(range.end_hash, Some(0xee));
+                assert_eq!(hash, Some(AnchorHash::v1(0xd4)));
+                assert_eq!(range.end_hash, Some(AnchorHash::v1(0xee)));
             }
             other => panic!("expected Delete, got {other:?}"),
         }
@@ -1631,7 +1655,7 @@ mod tests {
         match classify_op("SWAP 2..3:67:") {
             BlockTarget::Replace(range, hash) => {
                 assert_eq!(hash, None);
-                assert_eq!(range.end_hash, Some(0x67));
+                assert_eq!(range.end_hash, Some(AnchorHash::v1(0x67)));
             }
             other => panic!("expected Replace, got {other:?}"),
         }

@@ -2,12 +2,12 @@
 
 use crate::document::FileContent;
 use crate::error::HashlineError;
-use crate::hash::{ShortHash, format_short_hash};
+use crate::hash::{AnchorHash, format_short_hash};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Anchor {
-    Hash { short: ShortHash },
-    LineHash { line: usize, short: ShortHash },
+    Hash { short: AnchorHash },
+    LineHash { line: usize, short: AnchorHash },
     BlockAnchor { line: usize },
 }
 
@@ -132,17 +132,17 @@ pub fn resolve_with_entries(
 }
 
 fn resolve_unqualified(
-    short: ShortHash,
+    short: AnchorHash,
     entries: &[crate::document::LineEntry],
     fc: &FileContent,
 ) -> Result<ResolvedLine, HashlineError> {
     let path = fc.path.display().to_string();
-    let rendered_short = format_short_hash(short);
+    let rendered_short = short.render();
 
     let matching: Vec<usize> = entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.short_hash == short)
+        .filter(|(_, e)| short.matches(e.short_hash16))
         .map(|(i, _)| i)
         .collect();
 
@@ -175,12 +175,12 @@ fn resolve_unqualified(
 
 fn resolve_qualified(
     line: usize,
-    short: ShortHash,
+    short: AnchorHash,
     entries: &[crate::document::LineEntry],
     fc: &FileContent,
 ) -> Result<ResolvedLine, HashlineError> {
     let path = fc.path.display().to_string();
-    let rendered_short = format_short_hash(short);
+    let rendered_short = short.render();
     let idx = line
         .checked_sub(1)
         .ok_or_else(|| HashlineError::InvalidAnchor {
@@ -194,7 +194,7 @@ fn resolve_qualified(
         })?;
 
     // Fast path: exact line+hash match.
-    if actual.short_hash == short {
+    if short.matches(actual.short_hash16) {
         return Ok(ResolvedLine {
             index: idx,
             line_no: line,
@@ -214,7 +214,7 @@ fn resolve_qualified(
     let matching: Vec<usize> = entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.short_hash == short)
+        .filter(|(_, e)| short.matches(e.short_hash16))
         .map(|(i, _)| i)
         .collect();
 
@@ -309,7 +309,7 @@ fn resolve_qualified(
         anchor: format!("{line}:{rendered_short}").into_boxed_str(),
         line,
         expected: rendered_short.into_boxed_str(),
-        actual: format_short_hash(actual.short_hash).into_boxed_str(),
+        actual: short.render_actual(actual.short_hash16).into_boxed_str(),
         path: path.into_boxed_str(),
         relocated_suffix: context.into_boxed_str(),
     })
@@ -343,15 +343,23 @@ fn normalize_anchor_input(s: &str) -> String {
     s.trim().to_ascii_lowercase()
 }
 
-fn parse_short_hash(short: &str, original: &str) -> Result<ShortHash, HashlineError> {
-    if short.len() == 2 && short.chars().all(|ch| ch.is_ascii_hexdigit()) {
-        u8::from_str_radix(short, 16).map_err(|_| HashlineError::InvalidAnchor {
-            anchor: original.trim().to_owned(),
-        })
-    } else {
-        Err(HashlineError::InvalidAnchor {
-            anchor: original.trim().to_owned(),
-        })
+/// Parse a 2-hex (v1, 8-bit) or 4-hex (v2, 16-bit) hash. Anything else
+/// (1, 3, 5+ hex digits, non-hex) is an invalid anchor.
+fn parse_short_hash(short: &str, original: &str) -> Result<AnchorHash, HashlineError> {
+    let invalid = || HashlineError::InvalidAnchor {
+        anchor: original.trim().to_owned(),
+    };
+    if !short.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    match short.len() {
+        2 => u8::from_str_radix(short, 16)
+            .map(AnchorHash::v1)
+            .map_err(|_| invalid()),
+        4 => u16::from_str_radix(short, 16)
+            .map(AnchorHash::v2)
+            .map_err(|_| invalid()),
+        _ => Err(invalid()),
     }
 }
 
@@ -370,7 +378,7 @@ fn parse_line_number(raw: &str, original: &str) -> Result<usize, HashlineError> 
 }
 
 /// Try to parse a simple "line:hexhash" anchor.
-pub fn try_parse_line_anchor(anchor: &str) -> Option<(usize, ShortHash)> {
+pub fn try_parse_line_anchor(anchor: &str) -> Option<(usize, AnchorHash)> {
     let normalized = anchor.trim();
     if normalized.contains("..") || normalized.contains(".=") {
         return None;
@@ -472,7 +480,12 @@ mod tests {
 
     #[test]
     fn test_parse_unqualified() {
-        assert_eq!(parse_anchor("f1").unwrap(), Anchor::Hash { short: 0xf1 });
+        assert_eq!(
+            parse_anchor("f1").unwrap(),
+            Anchor::Hash {
+                short: AnchorHash::v1(0xf1)
+            }
+        );
     }
 
     #[test]
@@ -481,7 +494,7 @@ mod tests {
             parse_anchor("2:f1").unwrap(),
             Anchor::LineHash {
                 line: 2,
-                short: 0xf1
+                short: AnchorHash::v1(0xf1)
             }
         );
     }
@@ -493,14 +506,14 @@ mod tests {
             range.start,
             Anchor::LineHash {
                 line: 2,
-                short: 0xf1
+                short: AnchorHash::v1(0xf1)
             }
         );
         assert_eq!(
             range.end,
             Anchor::LineHash {
                 line: 4,
-                short: 0x9c
+                short: AnchorHash::v1(0x9c)
             }
         );
     }
@@ -510,7 +523,7 @@ mod tests {
         let content = "alpha\nbeta\ngamma\n";
         let fc = make_fc(content);
         let entries = fc.lines_with_hashes();
-        let hash = entries[0].short_hash;
+        let hash = AnchorHash::v1(entries[0].short_hash);
 
         let resolved = resolve(&Anchor::Hash { short: hash }, &fc).unwrap();
         assert_eq!(resolved.line_no, 1);
@@ -521,7 +534,7 @@ mod tests {
         let content = "alpha\nbeta\ngamma\n";
         let fc = make_fc(content);
         let entries = fc.lines_with_hashes();
-        let hash = entries[1].short_hash;
+        let hash = AnchorHash::v1(entries[1].short_hash);
 
         let resolved = resolve(
             &Anchor::LineHash {
@@ -542,7 +555,7 @@ mod tests {
         let error = resolve(
             &Anchor::LineHash {
                 line: 2,
-                short: 0xff,
+                short: AnchorHash::v1(0xff),
             },
             &fc,
         )
@@ -556,7 +569,7 @@ mod tests {
         let content = "alpha\nchanged\n";
         let fc = make_fc(content);
         let entries = fc.lines_with_hashes();
-        let hash = entries[1].short_hash; // real hash of "changed"
+        let hash = AnchorHash::v1(entries[1].short_hash); // real hash of "changed"
         // Use hash that matches something else in a different file scenario
         // Here we use a hash that doesn't match the line content but the
         // hash DOES exist at another line to trigger StaleAnchor.
@@ -570,7 +583,13 @@ mod tests {
     #[test]
     fn test_resolve_not_found() {
         let fc = make_fc("alpha\nbeta\n");
-        let error = resolve(&Anchor::Hash { short: 0xff }, &fc).unwrap_err();
+        let error = resolve(
+            &Anchor::Hash {
+                short: AnchorHash::v1(0xff),
+            },
+            &fc,
+        )
+        .unwrap_err();
         assert!(matches!(error, HashlineError::HashNotFound { .. }));
     }
 
@@ -581,14 +600,14 @@ mod tests {
             range.start,
             Anchor::LineHash {
                 line: 2,
-                short: 0xf1
+                short: AnchorHash::v1(0xf1)
             }
         );
         assert_eq!(
             range.end,
             Anchor::LineHash {
                 line: 4,
-                short: 0x9c
+                short: AnchorHash::v1(0x9c)
             }
         );
     }
@@ -608,7 +627,7 @@ mod tests {
     fn test_try_parse_line_anchor() {
         let (idx, hash) = try_parse_line_anchor("3:ab").unwrap();
         assert_eq!(idx, 2);
-        assert_eq!(hash, 0xab);
+        assert_eq!(hash, AnchorHash::v1(0xab));
     }
 
     // -- bd-find-block-quality-vff: bounded fuzzy relocation -------------
@@ -632,7 +651,7 @@ mod tests {
         // must fail with StaleAnchor like the multi-match path.
         let fc = relocation_fixture();
         let entries = fc.lines_with_hashes();
-        let hash = entries[0].short_hash; // hash of line 1
+        let hash = AnchorHash::v1(entries[0].short_hash); // hash of line 1
 
         let err = resolve(
             &Anchor::LineHash {
@@ -654,7 +673,7 @@ mod tests {
         // the radius: resolves but carries an in-band warning.
         let fc = relocation_fixture();
         let entries = fc.lines_with_hashes();
-        let hash = entries[0].short_hash;
+        let hash = AnchorHash::v1(entries[0].short_hash);
 
         let resolved = resolve(
             &Anchor::LineHash {
@@ -670,10 +689,54 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_v2_anchor() {
+        assert_eq!(
+            parse_anchor("2:abcd").unwrap(),
+            Anchor::LineHash {
+                line: 2,
+                short: AnchorHash::v2(0xabcd)
+            }
+        );
+        assert_eq!(
+            parse_anchor("abcd").unwrap(),
+            Anchor::Hash {
+                short: AnchorHash::v2(0xabcd)
+            }
+        );
+        // 3 hex digits are still invalid — neither v1 nor v2.
+        assert!(parse_anchor("2:abc").is_err());
+        assert!(try_parse_line_anchor("2:abc").is_none());
+        let (idx, hash) = try_parse_line_anchor("2:abcd").unwrap();
+        assert_eq!(idx, 1);
+        assert_eq!(hash, AnchorHash::v2(0xabcd));
+    }
+
+    #[test]
+    fn anchor_v2_distinguishes_lines_that_collide_in_v1() {
+        // Find two distinct lines whose 8-bit hashes collide but whose
+        // 16-bit hashes differ (birthday search; a few hundred tries).
+        let (a, b) = (0..10000)
+            .find_map(|i| {
+                let x = format!("v2 probe {i}");
+                let y = format!("v2 probe {i} extra");
+                let hx = crate::hash::short_hash_value16_indexed(&x, 1);
+                let hy = crate::hash::short_hash_value16_indexed(&y, 2);
+                ((hx as u8) == (hy as u8) && hx != hy).then_some((hx, hy))
+            })
+            .expect("a low-byte collision must appear quickly");
+        let v1 = AnchorHash::v1(a as u8);
+        assert!(v1.matches(a));
+        assert!(v1.matches(b)); // v1 cannot tell them apart
+        assert!(AnchorHash::v2(a).matches(a));
+        assert!(!AnchorHash::v2(a).matches(b)); // v2 can
+        assert!(!AnchorHash::v2(b).matches(a));
+    }
+
+    #[test]
     fn test_exact_match_has_no_warning() {
         let fc = make_fc("alpha\nbeta\ngamma\n");
         let entries = fc.lines_with_hashes();
-        let hash = entries[1].short_hash;
+        let hash = AnchorHash::v1(entries[1].short_hash);
         let resolved = resolve(
             &Anchor::LineHash {
                 line: 2,

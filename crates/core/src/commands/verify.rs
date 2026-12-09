@@ -5,7 +5,7 @@ use crate::cli::VerifyCmd;
 use crate::context::CommandContext;
 use crate::document::FileContent;
 use crate::error::HashlineError;
-use crate::hash::{format_short_hash, short_hash_value_indexed};
+use crate::hash::short_hash_value16_indexed;
 
 /// `hashline verify <file> N:hh ...` — check that anchors from an
 /// earlier `read` still point at the same content, before an agent
@@ -54,7 +54,7 @@ pub fn run<W: Write, E: Write>(
             });
         };
         let line = zero_based + 1;
-        let hash = format_short_hash(_short);
+        let hash = _short.render();
         if line > total {
             rows.push(Row {
                 line,
@@ -65,8 +65,8 @@ pub fn run<W: Write, E: Write>(
             continue;
         }
         let content = lines[line - 1];
-        let actual = short_hash_value_indexed(content, line);
-        if actual == _short {
+        let actual = short_hash_value16_indexed(content, line);
+        if _short.matches(actual) {
             rows.push(Row {
                 line,
                 hash,
@@ -78,7 +78,7 @@ pub fn run<W: Write, E: Write>(
                 line,
                 hash,
                 status: "STALE",
-                actual: Some(format_short_hash(actual)),
+                actual: Some(_short.render_actual(actual)),
             });
         }
     }
@@ -188,6 +188,10 @@ mod tests {
         crate::hash::format_short_hash(crate::hash::short_hash_value_indexed(content, line))
     }
 
+    fn hh16(content: &str, line: usize) -> String {
+        crate::hash::format_short_hash16(crate::hash::short_hash_value16_indexed(content, line))
+    }
+
     #[test]
     fn all_ok_when_anchors_match() {
         let h1 = hh("alpha", 1);
@@ -201,6 +205,23 @@ mod tests {
         assert!(out.contains("checked=2 ok=2 stale=0 missing=0"), "{out}");
         assert!(out.contains(&format!("1:{h1} OK")), "{out}");
         assert!(out.contains(&format!("3:{h3} OK")), "{out}");
+    }
+
+    #[test]
+    fn v2_anchor_verifies_and_reports_4_hex_actual() {
+        let h2 = hh16("beta", 2);
+        let (out, ok) = verify("alpha\nbeta\ngamma\n", &[&format!("2:{h2}")], false);
+        assert!(ok, "{out}");
+        assert!(out.contains(&format!("2:{h2} OK")), "{out}");
+        let wrong = crate::hash::format_short_hash16(
+            crate::hash::short_hash_value16_indexed("beta", 2) ^ 0x5555,
+        );
+        let (out, ok) = verify("alpha\nbeta\ngamma\n", &[&format!("2:{wrong}")], false);
+        assert!(!ok, "{out}");
+        assert!(
+            out.contains(&format!("2:{wrong} STALE actual={h2}")),
+            "{out}"
+        );
     }
 
     #[test]

@@ -1603,12 +1603,13 @@ mod audit_hardening_tests {
 
     #[test]
     fn non_hex_hash_rejected_whole_patch() {
+        // `SWAP 5:abcd:` is NOT in this list: 4 hex digits are a valid
+        // v2 (16-bit) anchor now (see four_hex_hash_accepted_as_v2).
         for patch in [
             "SWAP 2:zz:\n+replaced",
             "DEL 2:zz",
             "INS.POST 3:qq:\n+x",
             "SWAP 5:abc\n+x",
-            "SWAP 5:abcd:\n+x",
         ] {
             let (edits, _w, _f, aborted) = parse_patch(patch);
             assert!(edits.is_empty(), "{patch} produced edits: {edits:?}");
@@ -1622,14 +1623,34 @@ mod audit_hardening_tests {
         let (edits, _w, _f, aborted) = parse_patch("DEL 2:d4..4:ee");
         assert!(!aborted);
         assert_eq!(edits.len(), 3);
-        let hashes: Vec<Option<u8>> = edits
+        let hashes: Vec<Option<crate::hash::AnchorHash>> = edits
             .iter()
             .map(|e| match e {
                 Edit::Delete { expected_hash, .. } => *expected_hash,
                 other => panic!("expected Delete, got {other:?}"),
             })
             .collect();
-        assert_eq!(hashes, vec![Some(0xd4), None, Some(0xee)]);
+        assert_eq!(
+            hashes,
+            vec![
+                Some(crate::hash::AnchorHash::v1(0xd4)),
+                None,
+                Some(crate::hash::AnchorHash::v1(0xee))
+            ]
+        );
+    }
+
+    #[test]
+    fn four_hex_hash_accepted_as_v2() {
+        // `SWAP 5:abcd:` is a v2 (16-bit) anchor, not a malformed hash.
+        let (edits, _w, _f, aborted) = parse_patch("SWAP 5:abcd:\n+x");
+        assert!(!aborted);
+        assert_eq!(edits.len(), 2);
+        let delete_hash = edits.iter().find_map(|e| match e {
+            Edit::Delete { expected_hash, .. } => Some(*expected_hash),
+            _ => None,
+        });
+        assert_eq!(delete_hash, Some(Some(crate::hash::AnchorHash::v2(0xabcd))));
     }
 
     #[test]
