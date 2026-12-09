@@ -7,13 +7,13 @@ use crate::document::FileContent;
 use crate::error::HashlineError;
 use crate::hash::short_hash_value16_indexed;
 
-/// `hashline verify <file> N:hh ...` — check that anchors from an
+/// `hashline verify <file> N:hhhh ...` — check that anchors from an
 /// earlier `read` still point at the same content, before an agent
 /// spends a patch on them.
 ///
 /// Text mode: `OK file=<path> checked=<n> ok=<n> stale=<n> missing=<n>`
-/// then one row per anchor: `N:hh OK`, `N:hh STALE actual=zz`, or
-/// `N:hh MISSING`. JSON mode: the same rows as
+/// then one row per anchor: `N:hhhh OK`, `N:hhhh STALE actual=zzzz`, or
+/// `N:hhhh MISSING`. JSON mode: the same rows as
 /// `[{n, hash, status, actual}]`.
 ///
 /// Only the listed lines are hashed (windowed, like `read --range`),
