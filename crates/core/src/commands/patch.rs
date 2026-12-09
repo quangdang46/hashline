@@ -3157,9 +3157,8 @@ mod tests {
     #[test]
     fn strict_accepts_hash_qualified_anchor() {
         let dir = tempfile::tempdir().unwrap();
-        let h2 = crate::hash::format_short_hash(crate::hash::short_hash_value_indexed(
-            "line two", 2,
-        ));
+        let h2 =
+            crate::hash::format_short_hash(crate::hash::short_hash_value_indexed("line two", 2));
         let (out, result) = run_patch_strict(
             dir.path(),
             "a.txt",
