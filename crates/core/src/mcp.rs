@@ -613,12 +613,11 @@ fn handle_search(
         Ok(fc) => fc,
         Err(e) => return err_output(&e),
     };
-    let (matches, total) = match crate::commands::search::search_matches(
-        &fc, pattern, regex, ignore_case, limit,
-    ) {
-        Ok(found) => found,
-        Err(e) => return err_output(&e),
-    };
+    let (matches, total) =
+        match crate::commands::search::search_matches(&fc, pattern, regex, ignore_case, limit) {
+            Ok(found) => found,
+            Err(e) => return err_output(&e),
+        };
     if json {
         let structured = serde_json::json!({
             "success": true,
@@ -1223,7 +1222,9 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, JsonRpcError> {
             require_str(args, "pattern")?,
             opt_bool(args, "regex"),
             opt_bool(args, "ignore_case"),
-            args.get("limit").and_then(Value::as_u64).map(|v| v as usize),
+            args.get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize),
             opt_bool(args, "json"),
         ),
         "verify" | "hashline_verify" => {
@@ -1927,11 +1928,7 @@ mod tests {
         let path = dir.path().join("a.txt");
         let file = path.to_str().unwrap();
         std::fs::write(&path, "alpha\nbeta\ngamma\nbeta two\n").unwrap();
-        let result = call_tool(
-            "search",
-            &json!({"file": file, "pattern": "beta"}),
-        )
-        .unwrap();
+        let result = call_tool("search", &json!({"file": file, "pattern": "beta"})).unwrap();
         assert!(result.get("isError").is_none(), "{result}");
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("matches=2"), "{text}");
@@ -1985,7 +1982,11 @@ mod tests {
             &json!({"file": file, "anchors": ["2:0000"], "json": true}),
         )
         .unwrap();
-        assert_eq!(stale_result.get("isError"), Some(&json!(true)), "{stale_result}");
+        assert_eq!(
+            stale_result.get("isError"),
+            Some(&json!(true)),
+            "{stale_result}"
+        );
         assert_eq!(stale_result["structuredContent"]["stale"], 1);
         assert_eq!(stale_result["structuredContent"]["results"][0]["status"], "STALE");
     }
