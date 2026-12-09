@@ -738,6 +738,80 @@ b"
 }
 
 # ═════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════════
+# Streaming patch fast-path (issue #132) — needs a 100+ line file.
+# ═════════════════════════════════════════════════════════════════════
+
+# mk_big <name> [lines] — a numbered file, LF-terminated.
+mk_big() {
+    local n="${2:-150}"
+    seq 1 "$n" | sed 's/^/line /' > "$WORK/$1"
+}
+
+case_stream_unequal_swap() {
+    mk_big big.txt
+    OUT=$("$HASHLINE" patch "$WORK/big.txt" "SWAP 100:
++new-a
++new-b
++new-c" 2>&1)
+    assert_exit "stream unequal swap exits 0" 0 $?
+    assert_contains "stream unequal swap OK" "$OUT" "OK"
+    assert_eq "stream unequal swap line count" "152" "$(wc -l < "$WORK/big.txt" | tr -d ' ')"
+    assert_eq "stream unequal swap line 100" "new-a" "$(sed -n '100p' "$WORK/big.txt")"
+    assert_eq "stream unequal swap line 102" "new-c" "$(sed -n '102p' "$WORK/big.txt")"
+    assert_eq "stream unequal swap line 103" "line 101" "$(sed -n '103p' "$WORK/big.txt")"
+}
+
+case_stream_insert_inside_range() {
+    mk_big big.txt
+    OUT=$("$HASHLINE" patch "$WORK/big.txt" "DEL 50..52
+INS.POST 51:
++inside" 2>&1)
+    assert_exit "stream insert-inside exits 0" 0 $?
+    assert_eq "stream insert-inside line 50" "inside" "$(sed -n '50p' "$WORK/big.txt")"
+    assert_eq "stream insert-inside line 51" "line 53" "$(sed -n '51p' "$WORK/big.txt")"
+}
+
+case_stream_crlf() {
+    mk_big big.txt
+    awk '{ printf "%s\r\n", $0 }' "$WORK/big.txt" > "$WORK/crlf.txt"
+    OUT=$("$HASHLINE" patch "$WORK/crlf.txt" "SWAP 100:
++replaced 100" 2>&1)
+    assert_exit "stream CRLF exits 0" 0 $?
+    assert_eq "stream CRLF lines kept" "150" "$(grep -c $'\r' "$WORK/crlf.txt")"
+    assert_eq "stream CRLF line 100" "replaced 100" "$(sed -n '100p' "$WORK/crlf.txt" | tr -d '\r')"
+}
+
+case_stream_dry_run() {
+    mk_big big.txt
+    OUT=$("$HASHLINE" patch "$WORK/big.txt" "SWAP 100:
++replaced 100" --dry-run 2>&1)
+    assert_exit "stream dry-run exits 0" 0 $?
+    assert_contains "stream dry-run shows removed" "$OUT" "-line 100"
+    assert_contains "stream dry-run shows added" "$OUT" "+replaced 100"
+    assert_eq "stream dry-run leaves file untouched" "line 100" "$(sed -n '100p' "$WORK/big.txt")"
+}
+
+case_stream_verbose() {
+    mk_big big.txt
+    OUT=$("$HASHLINE" patch "$WORK/big.txt" "SWAP 100:
++replaced 100" --verbose 2>&1)
+    assert_exit "stream verbose exits 0" 0 $?
+    assert_contains "stream verbose header" "$OUT" "big.txt#"
+    assert_contains "stream verbose shows replaced line" "$OUT" "100:"
+    assert_contains "stream verbose shows new content" "$OUT" "replaced 100"
+}
+
+case_stream_emit_anchors() {
+    mk_big big.txt
+    OUT=$("$HASHLINE" patch "$WORK/big.txt" "SWAP 100:
++replaced 100" --emit-anchors 2>&1)
+    assert_exit "stream emit-anchors exits 0" 0 $?
+    assert_contains "stream emit-anchors header" "$OUT" "big.txt#"
+    assert_contains "stream emit-anchors shows replaced line" "$OUT" "100:"
+    assert_contains "stream emit-anchors shows new content" "$OUT" "replaced 100"
+}
+
 # Patch semantics / atomicity
 # ═════════════════════════════════════════════════════════════════════
 
@@ -1294,6 +1368,13 @@ t "output: json"                         case_output_json
 t "output: verbose"                      case_output_verbose
 t "output: dry-run"                      case_output_dry_run
 t "output: emit-anchors"                 case_output_emit_anchors
+
+t "stream: unequal swap"                 case_stream_unequal_swap
+t "stream: insert inside range"          case_stream_insert_inside_range
+t "stream: crlf"                         case_stream_crlf
+t "stream: dry-run"                      case_stream_dry_run
+t "stream: verbose"                      case_stream_verbose
+t "stream: emit-anchors"                 case_stream_emit_anchors
 
 t "patch: atomic batch on stale"         case_atomic_batch_on_stale
 t "patch: stdin multi-op"                case_patch_stdin_multi_op

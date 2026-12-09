@@ -44,6 +44,18 @@ pub fn take_apply_warnings() -> Vec<String> {
     APPLY_WARNINGS.with(|sink| std::mem::take(&mut *sink.borrow_mut()))
 }
 
+/// Warn that a mixed-EOL file is rewritten with the dominant ending
+/// throughout (bd-write-safety-batch-sz62). Shared by the normal path
+/// and the streaming fast-path (and its dry-run) so the text is
+/// identical wherever the patch is applied.
+pub(crate) fn warn_mixed_line_endings(line_ending: crate::normalize::LineEnding) {
+    eprintln!(
+        "warning: file has mixed line endings; write-back uses the dominant \
+         {:?} ending for every line",
+        line_ending
+    );
+}
+
 pub fn run<W: Write, E: Write>(
     ctx: &mut CommandContext<'_, W, E>,
     cmd: PatchCmd,
@@ -136,17 +148,27 @@ pub fn run<W: Write, E: Write>(
     // Resolved here (before the clone/hash passes) so the streaming
     // fast-path below can decide without paying for them.
     let emit_anchors = cmd.emit_anchors || emit_anchors_from_env();
-    // Streaming fast-path (issue #132): a single simple op on a large LF
-    // file is streamed line-by-line to an atomic temp file instead of
-    // cloning the whole file, hashing every line, and joining it back.
-    // Returns Some(changeset) when taken; None falls through to the
-    // normal path. Verbose mode is excluded by eligibility (it dumps
-    // the full file from `lines`).
+    // Streaming fast-path (issue #132): a batch of simple and block
+    // operations on a large file is streamed line-by-line to an atomic
+    // temp file instead of cloning the whole file, hashing every line,
+    // and joining it back. Returns Some(changeset) when taken; None
+    // falls through to the normal path. Verbose mode streams too — the
+    // renderer re-loads the just-written file for the dump.
     if !cmd.dry_run {
         if let Some(changeset) =
             crate::commands::stream_patch::try_stream_patch(ctx, &cmd, &fc, &edits, emit_anchors)?
         {
             render_patch_output(ctx, &cmd, &changeset, emit_anchors, None)?;
+            return Ok(());
+        }
+    }
+    // Streaming dry-run: the same fast path, into a buffer instead of a
+    // file — the diff rows it reports are the normal dry-run's.
+    if cmd.dry_run {
+        if let Some(diff_lines) =
+            crate::commands::stream_patch::try_stream_dry_run(&fc, &edits, &cmd.file)?
+        {
+            print_dry_run_diff(ctx, &cmd, &edits, &diff_lines)?;
             return Ok(());
         }
     }
@@ -208,11 +230,7 @@ pub fn run<W: Write, E: Write>(
     // per-line endings are not preserved. Warn loudly instead of silently
     // canonicalizing (bd-write-safety-batch-sz62).
     if crate::normalize::has_mixed_line_endings(&fc.raw) {
-        eprintln!(
-            "warning: file has mixed line endings; write-back uses the dominant \
-             {:?} ending for every line",
-            line_ending
-        );
+        warn_mixed_line_endings(line_ending);
     }
     // Restore the file's dominant line ending (LF/CRLF/CR) and re-attach the
     // BOM that `FileContent::load` stripped, so a patch round-trips the
@@ -226,26 +244,8 @@ pub fn run<W: Write, E: Write>(
         // Always diff the LF-normalized, BOM-free `result` against
         // `fc.normalized` — `final_text` now carries the file's EOL style
         // and BOM, which would show up as spurious diff lines (Bug #101).
-        let diff_text = &result;
-        if cmd.json {
-            // Return JSON diff info instead of text diff
-            let diff_lines = format_diff(&fc.normalized, diff_text);
-            let payload = serde_json::json!({
-                "success": true,
-                "file": cmd.file.display().to_string(),
-                "dry_run": true,
-                "edits_applied": count_operations(&edits),
-                "diff": diff_lines,
-            });
-            writeln!(ctx.stdout(), "{}", serde_json::to_string(&payload)?)?;
-        } else {
-            // Show a unified-diff-alike snippet instead of the entire file.
-            let original_text = &fc.normalized;
-            let diff_lines = format_diff(original_text, diff_text);
-            for dl in &diff_lines {
-                writeln!(ctx.stdout(), "{dl}")?;
-            }
-        }
+        let diff_lines = format_diff(&fc.normalized, &result);
+        print_dry_run_diff(ctx, &cmd, &edits, &diff_lines)?;
         return Ok(());
     }
 
@@ -268,11 +268,39 @@ pub fn run<W: Write, E: Write>(
     Ok(())
 }
 
+/// Print dry-run diff rows (text or JSON) — shared by the normal
+/// dry-run path and the streaming dry-run fast-path so both report
+/// byte-identical output.
+fn print_dry_run_diff<W: Write, E: Write>(
+    ctx: &mut CommandContext<'_, W, E>,
+    cmd: &PatchCmd,
+    edits: &[Edit],
+    diff_lines: &[String],
+) -> Result<(), HashlineError> {
+    if cmd.json {
+        // Return JSON diff info instead of text diff
+        let payload = serde_json::json!({
+            "success": true,
+            "file": cmd.file.display().to_string(),
+            "dry_run": true,
+            "edits_applied": count_operations(edits),
+            "diff": diff_lines,
+        });
+        writeln!(ctx.stdout(), "{}", serde_json::to_string(&payload)?)?;
+    } else {
+        // Show a unified-diff-alike snippet instead of the entire file.
+        for dl in diff_lines {
+            writeln!(ctx.stdout(), "{dl}")?;
+        }
+    }
+    Ok(())
+}
+
 /// Render a patch result (compact / verbose / JSON / NDJSON) from a
 /// [`ChangeSet`]. Shared by the normal apply path (which passes the full
 /// mutated line list, needed for the verbose full-file dump) and the
-/// streaming fast-path (which passes `None` — verbose mode is excluded
-/// from the fast-path, so the verbose arm never runs with `None`).
+/// streaming fast-path (which passes `None` — the verbose arm then
+/// re-loads the just-written file for the dump).
 fn render_patch_output<W: Write, E: Write>(
     ctx: &mut CommandContext<'_, W, E>,
     cmd: &PatchCmd,
@@ -330,11 +358,21 @@ fn render_patch_output<W: Write, E: Write>(
             )?;
             use crate::hash::write_short_hash16_bytes;
             let mut hash_buf = [0u8; 4];
-            for (i, content) in lines
-                .expect("verbose patch output needs the full line list")
-                .iter()
-                .enumerate()
-            {
+            // The streaming fast-path never materialises `lines`; re-load
+            // the just-written file and dump its visible lines instead.
+            // Byte-identical to the normal path's listing: the same
+            // normalized lines, hashed the same way.
+            let reloaded;
+            let visible: Vec<&str> = match lines {
+                Some(lines) => lines.iter().map(|s| s.as_str()).collect(),
+                None => {
+                    reloaded = crate::document::FileContent::load(&cmd.file)?;
+                    let all = reloaded.lines();
+                    let total = all.len() - usize::from(reloaded.trailing_newline);
+                    all[..total].to_vec()
+                }
+            };
+            for (i, content) in visible.iter().enumerate() {
                 let short = crate::hash::short_hash_value16_indexed(content, i + 1);
                 write_short_hash16_bytes(&mut hash_buf, short);
                 let hash_str = unsafe { std::str::from_utf8_unchecked(&hash_buf) };
