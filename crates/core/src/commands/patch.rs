@@ -293,7 +293,7 @@ fn render_patch_output<W: Write, E: Write>(
                 writeln!(ctx.stdout(), "-{}", line_num)?;
             }
             if emit_anchors {
-                write_updated_anchors(ctx.stdout(), &cmd.file.display().to_string(), &changeset)?;
+                write_updated_anchors(ctx.stdout(), &cmd.file.display().to_string(), changeset)?;
             }
         }
         crate::context::OutputMode::Verbose => {
@@ -421,7 +421,7 @@ fn render_patch_output<W: Write, E: Write>(
                 writeln!(ctx.stdout(), "-{}", line_num)?;
             }
             if emit_anchors {
-                write_updated_anchors(ctx.stdout(), &cmd.file.display().to_string(), &changeset)?;
+                write_updated_anchors(ctx.stdout(), &cmd.file.display().to_string(), changeset)?;
             }
         }
     }
