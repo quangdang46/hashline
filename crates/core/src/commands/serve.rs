@@ -751,7 +751,11 @@ fn handle_http(mut stream: TcpStream, token: &str) -> io::Result<()> {
         || request.method == "ping"
     {
         mcp::handle_request(&request, &mut session)
-    } else if request.id.as_ref().is_some_and(crate::cancel::is_request_cancelled) {
+    } else if request
+        .id
+        .as_ref()
+        .is_some_and(crate::cancel::is_request_cancelled)
+    {
         // A request cancelled before execution answers -32800 without
         // running (issue #133).
         if let Some(id) = request.id.as_ref() {
