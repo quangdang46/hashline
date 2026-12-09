@@ -298,6 +298,6 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["n"], 2);
         assert_eq!(lines[0]["content"], "beta");
-        assert_eq!(lines[0]["hash"].as_str().unwrap().len(), 2);
+        assert_eq!(lines[0]["hash"].as_str().unwrap().len(), 4);
     }
 }
