@@ -8,6 +8,7 @@ pub mod remove;
 pub mod rename;
 pub mod search;
 pub mod serve;
+pub mod stats;
 pub mod stream_patch;
 pub mod update;
 pub mod verify;
