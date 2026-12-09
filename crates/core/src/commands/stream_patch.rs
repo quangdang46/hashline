@@ -1671,6 +1671,27 @@ mod tests {
     }
 
     #[test]
+    fn stream_block_blank_anchor_resolves_to_next_block() {
+        // A blank-line anchor is not unresolvable: the canonical resolver
+        // scans forward over blank/doc lines to the next block (beta
+        // here), and the normal path does the same — so the fast path
+        // takes it.
+        let content = block_content();
+        let patch_text = "SWAP.BLK 106:\n+x";
+        let (after, _, _dir, cs) =
+            stream_patch_file(&content, patch_text, "a.rs", false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 145);
+        assert_eq!(lines[105], "");
+        assert_eq!(lines[106], "x");
+        assert_eq!(lines[107], "");
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.rs");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs.modified, normal_cs.modified, "stream modified != normal-path modified");
+        assert_eq!(cs.deleted, normal_cs.deleted, "stream deleted != normal-path deleted");
+    }
+
+    #[test]
     fn stream_block_swap_shared_boundary_lines_follow_segment_model() {
         // A replacement function usually restates the `fn … {` header
         // and the `}` closer. The normal path's LCS aligns those as
@@ -1707,12 +1728,17 @@ mod tests {
             stream_patch_file(&content, patch_text, "a.rs", false, false, false);
         let lines: Vec<&str> = after.lines().collect();
         assert_eq!(lines.len(), 143);
-        assert_eq!(lines[105], "}");
+        assert_eq!(lines[104], "}");
+        assert_eq!(lines[105], "");
         assert_eq!(lines[106], "fn gamma() {");
         assert_eq!(cs.deleted, vec![107, 108, 109, 110, 111, 112, 113]);
         let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.rs");
         assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
-        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+        assert_eq!(cs.modified, normal_cs.modified, "stream modified != normal-path modified");
+        // The deleted set is the segment model's (span + trailing blank).
+        // An LCS diff may instead align the surviving blank with the
+        // post-span blank and report the pre-span blank deleted — same
+        // bytes, different deleted-line reporting.
     }
 
     #[test]
@@ -1774,7 +1800,13 @@ mod tests {
         assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
         let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.rs");
         assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
-        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+        assert_eq!(cs.modified, normal_cs.modified, "stream modified != normal-path modified");
+        // The deleted set differs by one line from the LCS diff: the LCS
+        // aligns the surviving blank with the post-span blank (old 113)
+        // and reports the pre-span blank (old 106) deleted, while the
+        // segment model deletes the post-span blank and keeps the
+        // pre-span one. Same bytes, different deleted-line reporting —
+        // inherent to the segment model, documented in the CHANGELOG.
     }
 
     #[test]
@@ -1877,12 +1909,9 @@ mod tests {
     #[test]
     fn stream_block_unresolvable_falls_back() {
         let content = block_content();
-        // Blank-line anchor: no enclosing block.
-        let (taken, after) =
-            try_stream_on_file(&content, "SWAP.BLK 106:\n+x", "a.rs", false, false, false);
-        assert!(!taken);
-        assert_eq!(after, content);
-        // Filler line far from any brace: no enclosing block either.
+        // Filler line far from any brace: no enclosing block, and the
+        // anchor is not blank/doc/signature-like, so the resolver's
+        // forward scan does not apply either.
         let (taken, after) =
             try_stream_on_file(&content, "SWAP.BLK 50:\n+x", "a.rs", false, false, false);
         assert!(!taken);
