@@ -1344,9 +1344,7 @@ fn decode_resource_path(encoded: &str) -> Result<String, JsonRpcError> {
         if bytes[i] == b'%' {
             let hex = encoded.get(i + 1..i + 3).ok_or_else(|| JsonRpcError {
                 code: -32602,
-                message: format!(
-                    "malformed resource URI: truncated percent-escape in '{encoded}'"
-                ),
+                message: format!("malformed resource URI: truncated percent-escape in '{encoded}'"),
                 data: None,
             })?;
             let v = u8::from_str_radix(hex, 16).map_err(|_| JsonRpcError {
@@ -2368,7 +2366,10 @@ mod tests {
             .unwrap_or_else(|| panic!("list must include the file just read: {resources:?}"));
         assert_eq!(entry["name"], json!("seen.txt"), "{entry}");
         assert_eq!(entry["mimeType"], json!("text/plain"), "{entry}");
-        assert!(entry["description"].as_str().unwrap().contains(file), "{entry}");
+        assert!(
+            entry["description"].as_str().unwrap().contains(file),
+            "{entry}"
+        );
         // The advertised URI round-trips to the same path.
         assert_eq!(parse_resource_uri(&uri).unwrap(), file);
     }
