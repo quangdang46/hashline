@@ -125,7 +125,7 @@ Workflow:
    fresh listing requested with return_updated_anchors=true, or call read again.
 
 Critical rules:
-- Copy 1-based N:hh anchors from the latest read; never invent or adjust hashes.
+- Copy 1-based N:hhhh anchors from the latest read; never invent or adjust hashes.
   The [path#HASH] header is a file tag, not a line anchor. Hash validation is
   limited to supplied anchors, not every line or the whole file.
 - Prefix every payload line with + and preserve indentation after it. Do not
@@ -139,21 +139,21 @@ Tools: read, patch, write, find_block, remove_file, rename_file.
 Use write for new files, patch for existing-file edits. See patch's parameter
 schema for grammar, payload escaping, MCP examples, results and write limits.";
 
-const MCP_PATCH_FORMAT: &str = r#"Textual operations separated by newlines. Headers use 1-based line numbers; copy N:hh from read for hash validation at N. A trailing colon introduces payload on following lines.
+const MCP_PATCH_FORMAT: &str = r#"Textual operations separated by newlines. Headers use 1-based line numbers; copy N:hhhh from read for hash validation at N (v1 N:hh anchors are still accepted). A trailing colon introduces payload on following lines.
 
 Operations (headers below are followed by payload on separate lines unless noted):
 - Replace one original line, even when the payload has multiple lines:
-  SWAP N:hh:
+  SWAP N:hhhh:
   +replacement
 - Replace the inclusive original range N through M (N <= M):
-  SWAP N:hh..M:
+  SWAP N:hhhh..M:
   +first replacement line
   +second replacement line
-  The hash validates N only, not M or interior lines. Use N:hh..M, not two hash-qualified endpoints. Bare N..M is accepted but has no hash protection.
-- Insert before/after N: INS.PRE N:hh: / INS.POST N:hh:, followed by payload.
+  The hash validates N only, not M or interior lines. Use N:hhhh..M, not two hash-qualified endpoints. Bare N..M is accepted but has no hash protection.
+- Insert before/after N: INS.PRE N:hhhh: / INS.POST N:hhhh:, followed by payload.
 - Insert at the start/end: INS.HEAD: / INS.TAIL:, followed by payload; no anchor.
-- Delete one line/an inclusive range: DEL N:hh / DEL N:hh..M; no payload. A range hash validates only its start.
-- Replace/delete/insert before/after the enclosing block: SWAP.BLK N:hh: / DEL.BLK N:hh / INS.BLK.PRE N:hh: / INS.BLK.POST N:hh:. All except DEL.BLK take payload on following lines. Bare N is also accepted without hash validation. Boundaries use language-dependent brace/indent/end heuristics, not tree-sitter; find_block is a preview, not a guarantee of identical resolution. Prefer separate calls for block edits that interact with other changes.
+- Delete one line/an inclusive range: DEL N:hhhh / DEL N:hhhh..M; no payload. A range hash validates only its start.
+- Replace/delete/insert before/after the enclosing block: SWAP.BLK N:hhhh: / DEL.BLK N:hhhh / INS.BLK.PRE N:hhhh: / INS.BLK.POST N:hhhh:. All except DEL.BLK take payload on following lines. Bare N is also accepted without hash validation. Boundaries use language-dependent brace/indent/end heuristics, not tree-sitter; find_block is a preview, not a guarantee of identical resolution. Prefer separate calls for block edits that interact with other changes.
 - Move an inclusive range using a patch-local register: CUT N..M @name then PUT @name <K inserts before original line K; PUT @name without <K inserts at the start. Neither takes payload.
 
 Each body line must begin with + at column 1; everything after that marker is content, including indentation. + alone inserts a blank line; ++value inserts literal +value; +-item inserts literal -item. Do not use unified-diff deletion rows or include read-output prefixes. Use DEL for deletion (SWAP without body also deletes its target).
@@ -165,7 +165,7 @@ Insert: {"name":"patch","arguments":{"file":"a.txt","patch":"INS.POST 2:ab:\n+ad
 Delete: {"name":"patch","arguments":{"file":"a.txt","patch":"DEL 2:ab..4"}}
 Multiple operations: {"name":"patch","arguments":{"file":"a.txt","patch":"SWAP 2:ab:\n+replacement\nDEL 5:cd\nINS.TAIL:\n+last","return_updated_anchors":true}}
 
-All targets in a batch refer to the same pre-edit file, not intermediate output. Keep operations independent and non-overlapping. Unknown/malformed operation keywords can reject the whole patch; other parser warnings may accompany a successful edit. Parsing/application failures do not write the file; this is not a crash-safe or concurrent-write guarantee. On failure, inspect the error, read again for stale/invalid anchors, and rebuild rather than guessing or removing hashes. Success returns OK path#hash edits=N changed=N and rows (~N:hh|content modified, +N:hh|content inserted, -N deleted), plus parser warnings when present; full fresh anchors require return_updated_anchors (or server environment opt-in via HASHLINE_RETURN_ANCHORS). Writes are direct, not crash-safe transactions, and do not lock out concurrent writers."#;
+All targets in a batch refer to the same pre-edit file, not intermediate output. Keep operations independent and non-overlapping. Unknown/malformed operation keywords can reject the whole patch; other parser warnings may accompany a successful edit. Parsing/application failures do not write the file; this is not a crash-safe or concurrent-write guarantee. On failure, inspect the error, read again for stale/invalid anchors, and rebuild rather than guessing or removing hashes. Success returns OK path#hash edits=N changed=N and rows (~N:hhhh|content modified, +N:hhhh|content inserted, -N deleted), plus parser warnings when present; full fresh anchors require return_updated_anchors (or server environment opt-in via HASHLINE_RETURN_ANCHORS). Writes are direct, not crash-safe transactions, and do not lock out concurrent writers."#;
 
 // ---------------------------------------------------------------------------
 // MCP protocol types
@@ -193,7 +193,7 @@ fn tool_list() -> ToolList {
         tools: vec![
             ToolDefinition {
                 name: "read".into(),
-                description: "Read a UTF-8 text file before editing. Returns [path#HASH] and N:hh|content for every visible line; copy N:hh anchors into patch headers.".into(),
+                description: "Read a UTF-8 text file before editing. Returns [path#HASH] and N:hhhh|content for every visible line; copy N:hhhh anchors into patch headers.".into(),
                 input_schema: Some(serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -212,8 +212,8 @@ fn tool_list() -> ToolList {
                         "file": {"type": "string", "description": "Existing UTF-8 text file to patch; use anchors from the latest read of this file"},
                         "patch": {"type": "string", "description": MCP_PATCH_FORMAT},
                         "dry_run": {"type": "boolean", "description": "Default false. Validate/apply in memory without writing. Returns a bounded unified-diff-style change list (same @@/+/− rows as `patch --dry-run`), never the whole file. Parser and apply-time warnings, when present, appear before the diff. Not a diff of context; no fresh anchor listing, even if return_updated_anchors is true."},
-                        "return_updated_anchors": {"type": "boolean", "description": "Default false. After a successful non-dry-run write, append the complete [path#HASH] and N:hh|content listing for follow-up edits. Otherwise only changed rows are returned, unless the server enables HASHLINE_RETURN_ANCHORS."},
-                        "strict": {"type": "boolean", "description": "Default false. Reject patches that anchor existing lines by bare line number (N) with no content hash; use N:hh anchors from read instead. Also enabled server-wide by HASHLINE_STRICT=1."},
+                        "return_updated_anchors": {"type": "boolean", "description": "Default false. After a successful non-dry-run write, append the complete [path#HASH] and N:hhhh|content listing for follow-up edits. Otherwise only changed rows are returned, unless the server enables HASHLINE_RETURN_ANCHORS."},
+                        "strict": {"type": "boolean", "description": "Default false. Reject patches that anchor existing lines by bare line number (N) with no content hash; use N:hhhh anchors from read instead. Also enabled server-wide by HASHLINE_STRICT=1."},
                         "json": {"type": "boolean", "description": "Return the result as a JSON object (success, file, hash, edits_applied, changed, warnings, updated_anchors when requested) instead of compact text; default false. structuredContent carries the same object either way."}
                     },
                     "required": ["file", "patch"]
@@ -241,7 +241,7 @@ fn tool_list() -> ToolList {
                     "type": "object",
                     "properties": {
                         "file": {"type": "string", "description": "Existing UTF-8 text file whose block boundaries should be inspected"},
-                        "anchor": {"type": "string", "description": "N:hh anchor copied from read near the desired block (1-based line number and hash)"},
+                        "anchor": {"type": "string", "description": "N:hhhh anchor copied from read near the desired block (1-based line number and hash)"},
                         "json": {"type": "boolean", "description": "Return the block payload as a JSON object (file, line_count, language, block_lines) instead of compact text; default false. structuredContent carries the same object either way."}
                     },
                     "required": ["file", "anchor"]
@@ -349,7 +349,7 @@ fn io_err(context: &str, error: std::io::Error) -> ToolOutput {
 /// Line entries visible to callers. `lines_with_hashes` includes the
 /// trailing empty segment `split('\n')` produces when the file ends with a
 /// newline — that segment is not a real line, and emitting it produced a
-/// phantom `N:hh|` anchor that `patch` then rejected as out of bounds.
+/// phantom `N:hhhh|` anchor that `patch` then rejected as out of bounds.
 fn visible_entries(fc: &FileContent) -> Vec<crate::document::LineEntry> {
     let mut entries = fc.lines_with_hashes();
     if fc.trailing_newline && entries.last().is_some_and(|e| e.content.is_empty()) {
@@ -367,7 +367,7 @@ fn lines_json(entries: &[crate::document::LineEntry]) -> Vec<Value> {
         .map(|(i, entry)| {
             serde_json::json!({
                 "n": i + 1,
-                "hash": hash::format_short_hash(entry.short_hash),
+                "hash": hash::format_short_hash16(entry.short_hash16),
                 "content": entry.content,
             })
         })
@@ -392,7 +392,7 @@ fn handle_read(file: &str, json: bool) -> ToolOutput {
             structured,
         );
     }
-    // Agent-native compact: [path#hash] header + N:hh|content rows.
+    // Agent-native compact: [path#hash] header + N:hhhh|content rows.
     // The path is escaped so `#`/newline in filenames cannot corrupt the
     // anchor header. No structuredContent: building the per-line JSON
     // payload here made MCP `read` ~7.5x slower and ~1GB heavier on large
@@ -406,7 +406,7 @@ fn handle_read(file: &str, json: bool) -> ToolOutput {
         out.push_str(&format!(
             "{}:{}|{}\n",
             i + 1,
-            hash::format_short_hash(entry.short_hash),
+            hash::format_short_hash16(entry.short_hash16),
             entry.content
         ));
     }
@@ -617,7 +617,7 @@ fn handle_patch(
     let orig_line_count = lines.len();
 
     // Same lazy-hashing rule as the CLI patch path: per-line short hashes
-    // are only read for hash-qualified (`N:hh`) anchors.
+    // are only read for hash-qualified (`N:hhhh`) anchors.
     let entries = if crate::commands::patch::edits_need_hashes(&edits) {
         fc.lines_with_hashes()
     } else {
@@ -1308,7 +1308,11 @@ mod tests {
         let read: Value = serde_json::from_str(&handle_read(file, true).text).unwrap();
         let first_hash = read["lines"][0]["hash"].as_str().unwrap();
         let second_hash = read["lines"][1]["hash"].as_str().unwrap();
-        let stale_hash = if second_hash == "00" { "01" } else { "00" };
+        let stale_hash = if second_hash == "0000" {
+            "0001"
+        } else {
+            "0000"
+        };
         let valid = format!("SWAP 1:{first_hash}:\n+replacement");
         for (patch, error_fragment) in [
             (

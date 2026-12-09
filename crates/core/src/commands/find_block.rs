@@ -4,7 +4,7 @@ use crate::cli::FindBlockCmd;
 use crate::context::CommandContext;
 use crate::document::FileContent;
 use crate::error::HashlineError;
-use crate::hash::{format_short_hash, write_short_hash_bytes};
+use crate::hash::{format_short_hash16, write_short_hash16_bytes};
 
 /// Result JSON payload for find_block.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -80,11 +80,11 @@ pub fn run<W: Write, E: Write>(
             if let Some(ref warning) = payload.warning {
                 writeln!(ctx.stdout(), "Warning: {warning}")?;
             }
-            let mut hash_buf = [0u8; 2];
+            let mut hash_buf = [0u8; 4];
             for line in &payload.block_lines {
-                write_short_hash_bytes(
+                write_short_hash16_bytes(
                     &mut hash_buf,
-                    u8::from_str_radix(&line.hash, 16).unwrap_or(0),
+                    u16::from_str_radix(&line.hash, 16).unwrap_or(0),
                 );
                 let hash_str = std::str::from_utf8(&hash_buf).unwrap_or("??");
                 writeln!(ctx.stdout(), "{}:{}|{}", line.n, hash_str, line.content)?;
@@ -145,7 +145,7 @@ pub fn find_block_payload(
     let block_lines: Vec<IndexLineView> = (block_start..=block_end)
         .map(|i| IndexLineView {
             n: i + 1,
-            hash: format_short_hash(entries[i].short_hash),
+            hash: format_short_hash16(entries[i].short_hash16),
             content: entries[i].content.clone(),
         })
         .collect();
@@ -262,6 +262,7 @@ pub fn find_block_boundaries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::format_short_hash;
     use std::path::Path;
 
     fn make_fc(content: &str, name: &str) -> (FileContent, Vec<crate::document::LineEntry>) {

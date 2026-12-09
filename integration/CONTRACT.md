@@ -14,11 +14,11 @@ pins the exact contract both wrappers depend on. Golden fixtures live in `integr
 ### Text mode (default)
 ```
 [<path>#<4hex>]
-N:hh|content
+N:hhhh|content
 ...
 ```
 - `[path#HASH]` header: 4-hex file-content hash (top 16 bits of xxh3-64).
-- Each line: `LINE:2hex|content`. `2hex` is the per-line short hash (xxh32 low byte,
+- Each line: `LINE:4hex|content`. `4hex` is the per-line short hash (xxh32 low 16 bits,
   position-seeded for symbol-only lines — see `crates/core/src/hash.rs`).
 - Lines are 1-based.
 
@@ -47,15 +47,15 @@ hashline patch <file> '<patch>' --emit-anchors   # opt-in (issue #119): append f
 HASHLINE_RETURN_ANCHORS=1 hashline patch <file> '<patch>'  # same via env (MCP: return_updated_anchors=true)
 ```
 
-### Op syntax (anchor format `N:hh`)
+### Op syntax (anchor format `N:hhhh`; v1 `N:hh` still accepted)
 | Op | Meaning |
 |----|---------|
-| `SWAP N:hh:` +body | Replace line N (hash-validated) with body |
-| `SWAP N..M:hh:` +body | Replace range N..M with body |
-| `DEL N:hh` | Delete line N |
+| `SWAP N:hhhh:` +body | Replace line N (hash-validated) with body |
+| `SWAP N..M:hhhh:` +body | Replace range N..M with body |
+| `DEL N:hhhh` | Delete line N |
 | `DEL N..M` | Delete range |
-| `INS.PRE N:hh:` / `INS.POST N:hh:` / `INS.HEAD:` / `INS.TAIL:` +body | Insert body |
-| `SWAP.BLK N:` / `DEL.BLK N` / `INS.BLK.POST N:` | Block ops (language-aware) |
+| `INS.PRE N:hhhh:` / `INS.POST N:hhhh:` / `INS.HEAD:` / `INS.TAIL:` +body | Insert body |
+| `SWAP.BLK N:hhhh:` / `DEL.BLK N:hhhh` / `INS.BLK.POST N:hhhh:` | Block ops (language-aware) |
 | `CUT N..M [@name]` / `PUT [@name] <N:` | Named-register move (0.9.1+) |
 | `*** Begin Patch` / `*** End Patch` envelope | stdin multi-op (ignored if present) |
 
@@ -66,8 +66,8 @@ Body rows are `+TEXT`; `+` alone = blank; `++`→`+`, `+-`→`-` escapes.
 Success:
 ```text
 OK <path>#<4hex> edits=<n> changed=<n>
-~<line>:<hh>|content      # modified
-+<line>:<hh>|content      # inserted
+~<line>:<hhhh>|content      # modified
++<line>:<hhhh>|content      # inserted
 -<line>                   # deleted
 ```
 Opt-in fresh anchors (issue #119) — `--emit-anchors`, `HASHLINE_RETURN_ANCHORS=1`,
@@ -76,9 +76,9 @@ after the summary (compact) or an `updated_anchors: [{line, hash, text}]` array
 (`--json`), so follow-up edits reuse anchors without an extra `read`:
 ```text
 OK <path>#<4hex> edits=<n> changed=<n>
-~<line>:<hh>|content      # modified (as above)
+~<line>:<hhhh>|content      # modified (as above)
 [<path>#<4hex>]
-N:hh|content              # every line, fresh anchors
+N:hhhh|content              # every line, fresh anchors
 ...
 ```
 `write`: `OK <path>#<hash> lines=<n>`. `remove`: `OK <path>`. `rename`: `OK <src>><dst>`.
@@ -146,9 +146,9 @@ Prints a unified-diff-like snippet to stdout (`@@ -- ++ @@` + `-old`/`+new` line
 
 ## 5. Anchor format (must match across read + patch)
 
-`LINE:2hex` — 2 lowercase hex chars, xxh32 (low byte) of the line content
+`LINE:4hex` — 4 lowercase hex chars, xxh32 (low 16 bits) of the line content
 (`trim_end`), position-seeded (line number as xxh32 seed) **only for symbol-only lines**
 (no alphanumerics). Content lines keep seed-0. See `crates/core/src/hash.rs`.
 
-Wrappers must render and parse `N:hh|content` / `N:hh` **only** — never invent a different
+Wrappers must render `N:hhhh|content` / `N:hhhh` and parse both `N:hhhh` and legacy `N:hh` — never invent a different
 anchor alphabet. A golden fixture (`integration/fixtures/read-json.json`) pins this.

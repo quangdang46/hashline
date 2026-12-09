@@ -12,6 +12,11 @@ Format: grouped by release tag (newest first). `Thanks` credits non-maintainer c
 > path fails with `ERR TARGET_EXISTS`). The dedicated `hashline remove` /
 > `hashline rename` commands remain available.
 
+## [Unreleased]
+
+### Changed
+- **Anchors are now 16-bit (v2, `N:hhhh`)** — `read`, `search`, `verify`, `find-block`, `write`, MCP `read`, `Editor`, and patch output (verbose, JSON changed rows, `--emit-anchors`) all emit 4-hex line hashes instead of 2-hex. The v2 value is the low 16 bits of the same xxh32, so a v2 hash's low byte is the old v1 hash; collision probability per pair drops from ~1/256 to ~1/65536. The parser still accepts legacy `N:hh` anchors (dual format), so old scripts and pasted `read` output keep working.
+
 ## [v0.9.26] - 2026-11-24
 
 ### Fixes

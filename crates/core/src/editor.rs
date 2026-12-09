@@ -228,7 +228,7 @@ impl Editor {
             })
             .map(|(i, entry)| LineWithHash {
                 n: i + 1,
-                hash: hash::format_short_hash(entry.short_hash),
+                hash: hash::format_short_hash16(entry.short_hash16),
                 content: entry.content.clone(),
             })
             .collect();
@@ -690,7 +690,7 @@ impl Editor {
             })
             .map(|(i, entry)| LineWithHash {
                 n: i + 1,
-                hash: hash::format_short_hash(entry.short_hash),
+                hash: hash::format_short_hash16(entry.short_hash16),
                 content: entry.content.clone(),
             })
             .collect();
@@ -741,7 +741,7 @@ impl Editor {
             .enumerate()
             .map(|(i, entry)| LineWithHash {
                 n: start + i + 1,
-                hash: hash::format_short_hash(entry.short_hash),
+                hash: hash::format_short_hash16(entry.short_hash16),
                 content: entry.content.clone(),
             })
             .collect();
@@ -888,7 +888,7 @@ mod tests {
         let result = ed.read(&path).unwrap();
         assert_eq!(result.lines.len(), 3);
         assert_eq!(result.lines[0].content, "fn main() {");
-        assert_eq!(result.lines[0].hash.len(), 2);
+        assert_eq!(result.lines[0].hash.len(), 4);
     }
 
     #[test]

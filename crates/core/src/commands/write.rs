@@ -109,12 +109,12 @@ pub fn run<W: Write, E: Write>(
             let raw_lines = fc.lines();
             let entries = fc.lines_with_hashes();
             writeln!(ctx.stdout(), "[{}#{}]", fc.path.display(), fc.hash)?;
-            let mut hash_buf = [0u8; 2];
+            let mut hash_buf = [0u8; 4];
             for (i, entry) in entries.iter().enumerate() {
                 if entry.content.is_empty() && i == raw_lines.len() - 1 && fc.trailing_newline {
                     continue;
                 }
-                hash::write_short_hash_bytes(&mut hash_buf, entry.short_hash);
+                hash::write_short_hash16_bytes(&mut hash_buf, entry.short_hash16);
                 let hash_str = unsafe { std::str::from_utf8_unchecked(&hash_buf) };
                 writeln!(ctx.stdout(), "{}:{}|{}", i + 1, hash_str, entry.content)?;
             }
@@ -133,7 +133,7 @@ pub fn run<W: Write, E: Write>(
                 .map(|(i, entry)| {
                     serde_json::json!({
                         "n": i + 1,
-                        "hash": hash::format_short_hash(entry.short_hash),
+                        "hash": hash::format_short_hash16(entry.short_hash16),
                         "content": entry.content,
                     })
                 })

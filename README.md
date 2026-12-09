@@ -351,7 +351,7 @@ INS.POST 2:
 | `I/O error: No such file or directory` | Path does not exist | Check path + permissions |
 | `line 2 content changed since last read` | File modified after `read` | `hashline read <file>` retry patch |
 | `hash 'ff' not found in demo.txt` | Anchor copied from wrong/stale read | Re-read + copy fresh hash |
-| `hash 'ab' matches 3 lines` | 2-hex hash collides with other lines | Use line-qualified `2:ab` anchor |
+| `hash 'abcd' matches 2 lines` | 4-hex hash collides with another line (rare) | Use line-qualified `2:abcd` anchor |
 
 ---
 

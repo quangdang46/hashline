@@ -86,7 +86,7 @@ assert_file_exact() {
 # mk <name> <content> — write into the case's work dir, newline-terminated.
 mk() { printf '%s\n' "$2" > "$WORK/$1"; }
 
-# hash_of <file> <line> — current 2-char hash of a line, straight from `read`.
+# hash_of <file> <line> — current 4-char hash of a line, straight from `read`.
 hash_of() {
     "$HASHLINE" read "$WORK/$1" 2>/dev/null \
         | awk -F'[:|]' -v n="$2" '$1==n {gsub(/ /,"",$2); print $2; exit}'
@@ -98,7 +98,7 @@ anchor() { printf '%s:%s' "$2" "$(hash_of "$1" "$2")"; }
 # A hash that is guaranteed not to be the one on that line.
 stale_hash_of() {
     local h; h=$(hash_of "$1" "$2")
-    if [ "$h" = "00" ]; then echo "01"; else echo "00"; fi
+    if [ "$h" = "0000" ]; then echo "0001"; else echo "0000"; fi
 }
 
 # ── Runner ───────────────────────────────────────────────────────────
