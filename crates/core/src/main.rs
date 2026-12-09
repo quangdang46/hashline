@@ -374,13 +374,21 @@ fn run<W: Write, E: Write>(cli: Cli, stdout: &mut W, stderr: &mut E) -> Result<i
 /// tool arguments.
 fn daemon_route(command: &Commands) -> Option<(&'static str, Value)> {
     match command {
-        Commands::Read(cmd) => Some((
-            "read",
-            serde_json::json!({
-                "file": cmd.file.to_string_lossy(),
-                "json": cmd.json,
-            }),
-        )),
+        Commands::Read(cmd) => {
+            // Ranged reads have no daemon equivalent yet (the MCP `read`
+            // tool takes no range params) — run locally rather than
+            // silently dropping `--range`/`--offset`/`--limit`.
+            if cmd.range.is_some() || cmd.offset.is_some() || cmd.limit.is_some() {
+                return None;
+            }
+            Some((
+                "read",
+                serde_json::json!({
+                    "file": cmd.file.to_string_lossy(),
+                    "json": cmd.json,
+                }),
+            ))
+        }
         Commands::Patch(cmd) => {
             if cmd.safe || cmd.verbose {
                 return None;
@@ -902,6 +910,12 @@ mod tests {
                 file: PathBuf::from("missing.txt"),
                 json: false,
                 no_cache: false,
+
+                range: None,
+
+                offset: None,
+
+                limit: None,
             }),
         };
         let mut stdout = Vec::new();

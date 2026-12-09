@@ -105,6 +105,12 @@ mod tests {
             file: PathBuf::from("demo.txt"),
             json: true,
             no_cache: false,
+
+            range: None,
+
+            offset: None,
+
+            limit: None,
         });
 
         assert_eq!(output_mode_for(&command), OutputMode::Json);
@@ -116,6 +122,12 @@ mod tests {
             file: PathBuf::from("demo.txt"),
             json: false,
             no_cache: false,
+
+            range: None,
+
+            offset: None,
+
+            limit: None,
         });
 
         assert_eq!(output_mode_for(&command), OutputMode::Compact);
