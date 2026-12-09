@@ -868,6 +868,7 @@ pub fn apply_edits_pure(
             .map(|(i, s)| crate::document::LineEntry {
                 content: s.to_string(),
                 short_hash: crate::hash::short_hash_value_indexed(s, i + 1),
+                short_hash16: crate::hash::short_hash_value16_indexed(s, i + 1),
             })
             .collect()
     };
@@ -2031,6 +2032,7 @@ mod tests {
             .map(|s| crate::document::LineEntry {
                 content: s.clone(),
                 short_hash: crate::hash::short_hash_value(s),
+                short_hash16: crate::hash::short_hash_value16(s),
             })
             .collect();
         apply_edits(
@@ -2055,6 +2057,7 @@ mod tests {
             .enumerate()
             .map(|(i, content)| crate::document::LineEntry {
                 short_hash: crate::hash::short_hash_value_indexed(&content, i + 1),
+                short_hash16: crate::hash::short_hash_value16_indexed(&content, i + 1),
                 content,
             })
             .collect();
@@ -2279,7 +2282,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(anchor.line, 2);
-                assert_eq!(*expected_hash, Some(0x67));
+                assert_eq!(*expected_hash, Some(crate::hash::AnchorHash::v1(0x67)));
             }
             other => panic!("expected Delete, got {other:?}"),
         }
@@ -2344,6 +2347,7 @@ mod tests {
             .map(|s| crate::document::LineEntry {
                 content: s.clone(),
                 short_hash: crate::hash::short_hash_value(s),
+                short_hash16: crate::hash::short_hash_value16(s),
             })
             .collect();
         apply_edits(
@@ -3307,6 +3311,7 @@ mod tests {
             .map(|s| crate::document::LineEntry {
                 content: s.clone(),
                 short_hash: crate::hash::short_hash_value(s),
+                short_hash16: crate::hash::short_hash_value16(s),
             })
             .collect();
         apply_edits_tracked(
@@ -3691,6 +3696,7 @@ mod tests {
             .map(|(i, s)| crate::document::LineEntry {
                 content: s.clone(),
                 short_hash: crate::hash::short_hash_value_indexed(s, i + 1),
+                short_hash16: crate::hash::short_hash_value16_indexed(s, i + 1),
             })
             .collect();
         let cs = apply_edits_tracked(
@@ -4143,6 +4149,7 @@ mod tests {
                     .map(|(i, s)| crate::document::LineEntry {
                         content: s.clone(),
                         short_hash: crate::hash::short_hash_value_indexed(s, i + 1),
+                        short_hash16: crate::hash::short_hash_value16_indexed(s, i + 1),
                     })
                     .collect();
                 let err = apply_edits(&mut lines, &entries, Path::new("fuzz.txt"), &edits)
