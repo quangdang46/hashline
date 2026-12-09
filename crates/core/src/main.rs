@@ -902,6 +902,12 @@ mod tests {
                 file: PathBuf::from("missing.txt"),
                 json: false,
                 no_cache: false,
+
+                range: None,
+
+                offset: None,
+
+                limit: None,
             }),
         };
         let mut stdout = Vec::new();
