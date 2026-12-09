@@ -54,7 +54,6 @@ pub struct ReadCmd {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
-#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
 #[command(about = "Search a file and return matching lines as anchors (N:hh|content)")]
 pub struct SearchCmd {
     pub file: PathBuf,
@@ -72,6 +71,7 @@ pub struct SearchCmd {
     pub json: bool,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
 #[command(about = "Apply a hashline patch string to a file")]
 pub struct PatchCmd {
     pub file: PathBuf,
