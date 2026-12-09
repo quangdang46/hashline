@@ -1308,7 +1308,11 @@ mod tests {
         let read: Value = serde_json::from_str(&handle_read(file, true).text).unwrap();
         let first_hash = read["lines"][0]["hash"].as_str().unwrap();
         let second_hash = read["lines"][1]["hash"].as_str().unwrap();
-        let stale_hash = if second_hash == "0000" { "0001" } else { "0000" };
+        let stale_hash = if second_hash == "0000" {
+            "0001"
+        } else {
+            "0000"
+        };
         let valid = format!("SWAP 1:{first_hash}:\n+replacement");
         for (patch, error_fragment) in [
             (
