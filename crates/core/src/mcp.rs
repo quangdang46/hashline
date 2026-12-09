@@ -941,7 +941,11 @@ struct IdempotencyCache {
 impl IdempotencyCache {
     const MAX_ENTRIES: usize = 128;
 
-    fn lookup(&self, request_id: &str, fingerprint: &str) -> Result<Option<ToolOutput>, HashlineError> {
+    fn lookup(
+        &self,
+        request_id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<ToolOutput>, HashlineError> {
         match self.entries.get(request_id) {
             None => Ok(None),
             Some((stored, output)) if stored == fingerprint => Ok(Some(output.clone())),
@@ -1672,7 +1676,10 @@ mod tests {
         assert!(first.get("isError").is_none(), "{first}");
         let second = call_tool("patch", &args).unwrap();
         assert!(second.get("isError").is_none(), "{second}");
-        assert_eq!(first, second, "retry must return the cached result verbatim");
+        assert_eq!(
+            first, second,
+            "retry must return the cached result verbatim"
+        );
         // Applied exactly once: the swap landed, the file was not
         // re-patched (a second apply would have failed stale-anchor).
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\nTWO\nthree\n");
@@ -1735,7 +1742,15 @@ mod tests {
                 result.text
             );
         }
-        let result = handle_patch(file, Some("INS.HEAD:\n+first"), None, false, true, false, false);
+        let result = handle_patch(
+            file,
+            Some("INS.HEAD:\n+first"),
+            None,
+            false,
+            true,
+            false,
+            false,
+        );
         let fresh_read = handle_read(file, false).text;
         let fresh_rows = fresh_read
             .lines()
