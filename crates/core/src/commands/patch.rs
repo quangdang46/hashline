@@ -428,7 +428,6 @@ fn render_patch_output<W: Write, E: Write>(
 
 }
 
-
 /// True when `HASHLINE_RETURN_ANCHORS` is set to a truthy value
 /// (`1`, `true`, `yes`, `on`). Lets agents opt in without touching argv.
 pub fn emit_anchors_from_env() -> bool {
