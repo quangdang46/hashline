@@ -497,9 +497,7 @@ fn changeset_for(op: &StreamOp, file_hash: String, new_count: usize) -> ChangeSe
             Vec::new(),
             Vec::new(),
         ),
-        StreamOp::Delete { start, end, .. } => {
-            (Vec::new(), Vec::new(), (*start..=*end).collect())
-        }
+        StreamOp::Delete { start, end, .. } => (Vec::new(), Vec::new(), (*start..=*end).collect()),
         StreamOp::InsertAfter { line, texts, .. } => (
             Vec::new(),
             texts
@@ -601,14 +599,7 @@ pub(crate) fn try_stream_patch<W: Write, E: Write>(
         fc.trailing_newline,
         new_count > 0,
     );
-    let (file_hash, new_count) = stream_write(
-        &cmd.file,
-        fc,
-        &op,
-        &lines,
-        total,
-        trailing_after,
-    )?;
+    let (file_hash, new_count) = stream_write(&cmd.file, fc, &op, &lines, total, trailing_after)?;
     #[cfg(test)]
     STREAM_PATCH_TAKEN.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(Some(changeset_for(&op, file_hash, new_count)))
@@ -633,7 +624,18 @@ mod tests {
             + "\n"
     }
 
-    fn stream_patch(content: &str, patch_text: &str, json: bool, verbose: bool, emit_anchors: bool) -> (String, std::path::PathBuf, tempfile::TempDir, crate::types::ChangeSet) {
+    fn stream_patch(
+        content: &str,
+        patch_text: &str,
+        json: bool,
+        verbose: bool,
+        emit_anchors: bool,
+    ) -> (
+        String,
+        std::path::PathBuf,
+        tempfile::TempDir,
+        crate::types::ChangeSet,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
         std::fs::write(&path, content).unwrap();
@@ -655,14 +657,19 @@ mod tests {
         let mut stderr = Vec::new();
         let mode = crate::context::output_mode_for(&crate::cli::Commands::Patch(cmd.clone()));
         let mut ctx = CommandContext::new(&mut stdout, &mut stderr, mode);
-        let cs = try_stream_patch(&mut ctx, &cmd, &fc, &edits, emit_anchors)
-            .unwrap();
+        let cs = try_stream_patch(&mut ctx, &cmd, &fc, &edits, emit_anchors).unwrap();
         assert!(cs.is_some(), "expected fast-path to be taken");
         let cs = cs.unwrap();
         (std::fs::read_to_string(&path).unwrap(), path, dir, cs)
     }
 
-    fn try_stream_on(content: &str, patch_text: &str, dry_run: bool, verbose: bool, emit_anchors: bool) -> (bool, String) {
+    fn try_stream_on(
+        content: &str,
+        patch_text: &str,
+        dry_run: bool,
+        verbose: bool,
+        emit_anchors: bool,
+    ) -> (bool, String) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
         std::fs::write(&path, content).unwrap();
@@ -703,7 +710,14 @@ mod tests {
     fn classify_swap_single_line() {
         let (edits, _, _, _) = parse_patch("SWAP 5:\n+replaced");
         let op = classify_stream_op(&edits).unwrap();
-        assert!(matches!(op, super::StreamOp::Swap { start: 5, end: 5, .. }));
+        assert!(matches!(
+            op,
+            super::StreamOp::Swap {
+                start: 5,
+                end: 5,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -711,7 +725,11 @@ mod tests {
         let (edits, _, _, _) = parse_patch("DEL 2..4");
         assert!(matches!(
             classify_stream_op(&edits).unwrap(),
-            super::StreamOp::Delete { start: 2, end: 4, .. }
+            super::StreamOp::Delete {
+                start: 2,
+                end: 4,
+                ..
+            }
         ));
         let (edits, _, _, _) = parse_patch("INS.POST 3:\n+new");
         assert!(matches!(
@@ -732,7 +750,8 @@ mod tests {
     #[test]
     fn stream_swap_large_file() {
         let content = big_content(150);
-        let (after, path, _dir, cs) = stream_patch(&content, "SWAP 100:\n+replaced 100", false, false, false);
+        let (after, path, _dir, cs) =
+            stream_patch(&content, "SWAP 100:\n+replaced 100", false, false, false);
         assert!(taken());
         let lines: Vec<&str> = after.lines().collect();
         assert_eq!(lines.len(), 150);
@@ -757,7 +776,8 @@ mod tests {
         assert_eq!(after.lines().count(), 147);
         assert_eq!(cs.deleted, vec![10, 11, 12]);
         assert!(!after.contains("line 10\n"));
-        let (after, _, _dir, cs) = stream_patch(&content, "INS.POST 50:\n+inserted", false, false, false);
+        let (after, _, _dir, cs) =
+            stream_patch(&content, "INS.POST 50:\n+inserted", false, false, false);
         assert!(taken());
         let lines: Vec<&str> = after.lines().collect();
         assert_eq!(lines.len(), 151);
@@ -793,7 +813,11 @@ mod tests {
         assert!(out.starts_with("OK "), "{out}");
         assert!(out.contains("~100:"), "{out}");
         let fc = FileContent::load(&path).unwrap();
-        assert!(out.contains(&format!("#{}", fc.hash)), "{out} vs {}", fc.hash);
+        assert!(
+            out.contains(&format!("#{}", fc.hash)),
+            "{out} vs {}",
+            fc.hash
+        );
     }
 
     #[test]
