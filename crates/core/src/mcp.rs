@@ -3470,6 +3470,9 @@ mod tests {
     /// a root (`file:///tmp/ws`, `file:///C:/ws` on Windows).
     fn file_uri(path: &Path) -> String {
         let s = path.to_string_lossy().replace('\\', "/");
+        // On Windows, `canonicalize` returns a verbatim `\\?\C:\...` path;
+        // a real client sends `file:///C:/...`, so strip that prefix first.
+        let s = s.strip_prefix("//?/").unwrap_or(&s);
         format!("file:///{}", s.trim_start_matches('/'))
     }
 
