@@ -4,7 +4,7 @@ use crate::cli::FindBlockCmd;
 use crate::context::CommandContext;
 use crate::document::FileContent;
 use crate::error::HashlineError;
-use crate::hash::{format_short_hash, format_short_hash16, write_short_hash16_bytes};
+use crate::hash::{format_short_hash16, write_short_hash16_bytes};
 
 /// Result JSON payload for find_block.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -262,6 +262,7 @@ pub fn find_block_boundaries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::format_short_hash;
     use std::path::Path;
 
     fn make_fc(content: &str, name: &str) -> (FileContent, Vec<crate::document::LineEntry>) {
