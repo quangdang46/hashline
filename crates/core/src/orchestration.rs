@@ -76,6 +76,12 @@ mod tests {
             file: PathBuf::from("demo.txt"),
             json: false,
             no_cache: false,
+
+            range: None,
+
+            offset: None,
+
+            limit: None,
         });
         assert_eq!(command_name(&cmd), "read");
     }
