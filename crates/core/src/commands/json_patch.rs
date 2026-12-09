@@ -145,12 +145,14 @@ fn parse_hash(
 ) -> Result<Option<AnchorHash>, HashlineError> {
     match hash {
         None => Ok(None),
-        Some(h) => parse_short_hash(h).ok_or_else(|| {
-            rejected(
-                op_index,
-                format!("{what} '{h}' is not a 2- or 4-hex anchor hash (N:hh / N:hhhh)"),
-            )
-        }),
+        Some(h) => parse_short_hash(h)
+            .ok_or_else(|| {
+                rejected(
+                    op_index,
+                    format!("{what} '{h}' is not a 2- or 4-hex anchor hash (N:hh / N:hhhh)"),
+                )
+            })
+            .map(Some),
     }
 }
 
