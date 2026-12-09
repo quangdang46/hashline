@@ -38,7 +38,7 @@ fn visible_len(total_len: usize, last_is_empty: bool) -> usize {
 /// feed lines in — `&[LineEntry]` for the normal path, `&[&str]` for the
 /// stream path — so warning text and repair decisions are identical by
 /// construction.
-fn detect_boundary_issues_with<F>(
+fn detect_boundary_issues_with<'a, F>(
     payload: &[String],
     start_line: usize,
     end_line: usize,
@@ -47,7 +47,7 @@ fn detect_boundary_issues_with<F>(
     visible: usize,
 ) -> Vec<String>
 where
-    F: Fn(usize) -> Option<&str>,
+    F: Fn(usize) -> Option<&'a str>,
 {
     let mut warnings = Vec::new();
     if payload.is_empty() || len == 0 {
@@ -138,7 +138,7 @@ pub fn detect_boundary_issues_lines(
 /// Shared core of the boundary-echo repair below; see
 /// [`detect_boundary_issues_with`] for the `line_at` / `len` / `visible`
 /// contract.
-fn repair_boundary_echo_with<F>(
+fn repair_boundary_echo_with<'a, F>(
     payload: &[String],
     start_line: usize,
     end_line: usize,
@@ -147,7 +147,7 @@ fn repair_boundary_echo_with<F>(
     visible: usize,
 ) -> Option<(Vec<String>, String)>
 where
-    F: Fn(usize) -> Option<&str>,
+    F: Fn(usize) -> Option<&'a str>,
 {
     if payload.is_empty() || len == 0 {
         return None;
