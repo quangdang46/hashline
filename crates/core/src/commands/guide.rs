@@ -231,6 +231,21 @@ pub fn run<W: Write, E: Write>(
       Cheap file facts: lines, bytes, newline style, BOM, trailing
       newline. No per-line hashing.
 
+──────────────────────  SNAPSHOTS  ───────────────────────
+
+  Snapshots are full-file versions stored under ~/.hashline/snapshots
+  (HASHLINE_SNAPSHOT_DIR overrides), one JSON file per (path, hash).
+  Unlike the in-memory cache, they survive the process that took them.
+  hashline snapshot <file> [--json]
+      Record the current content; prints its 4-hex tag (the snapshot id).
+  hashline snapshots [file] [--json]
+      List retained snapshots, newest first (4 versions per path).
+  hashline snapshot-restore <file> <hash> [--from <hash>] [--lock]
+      Restore the file to the snapshot. Fails loud instead of blindly
+      overwriting: STALE_FILE when the file changed outside the snapshot
+      history, unless --from asserts the current file tag. The restored
+      text keeps the file's newline style and BOM.
+
 ──────────────────────  DAEMON MODE  ──────────────────────────
 
   # Start daemon:

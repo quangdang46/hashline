@@ -30,6 +30,9 @@ pub enum Commands {
     Remove(RemoveCmd),
     Rename(RenameCmd),
     Update(UpdateCmd),
+    Snapshot(SnapshotCmd),
+    Snapshots(SnapshotsCmd),
+    SnapshotRestore(SnapshotRestoreCmd),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
@@ -243,6 +246,43 @@ pub struct UpdateCmd {
         help = "Install a specific release version (e.g. 0.9.16) instead of the latest"
     )]
     pub version: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "Record the current content of a file as a durable snapshot")]
+pub struct SnapshotCmd {
+    pub file: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "List retained durable snapshots (for one file, or all files)")]
+pub struct SnapshotsCmd {
+    pub file: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "Restore a file to a durable snapshot (fails loud on drift)")]
+pub struct SnapshotRestoreCmd {
+    pub file: PathBuf,
+    /// Snapshot id: the 4-hex tag printed by `snapshot` / `snapshots`.
+    pub hash: String,
+    /// Assert the current file tag is this before restoring; without it
+    /// the current content must be the snapshot itself or another
+    /// retained version, else the restore fails with STALE_FILE.
+    #[arg(long, value_name = "HASH")]
+    pub from: Option<String>,
+    /// Opt-in file lock (issue #131): hold an exclusive lock on the
+    /// target file across the drift check → write window. Also enabled
+    /// via `HASHLINE_LOCK=1`.
+    #[arg(long)]
+    #[serde(default)]
+    pub lock: bool,
     #[arg(long)]
     pub json: bool,
 }

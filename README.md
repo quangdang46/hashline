@@ -269,6 +269,9 @@ EOF
 | `search` | Find lines by substring/regex, returns `N:hhhh` anchors | |
 | `verify` | Check anchors from an earlier read are still fresh | |
 | `stats` | Cheap file facts (lines, bytes, newline style, BOM) — no per-line hashing | |
+| `snapshot` | Record the current content as a durable snapshot (survives the process) | |
+| `snapshots` | List retained snapshots, newest first | |
+| `snapshot-restore` | Restore a file to a snapshot; fails loud on drift (`--from <hash>` asserts the current tag, `--lock` serializes the write) | |
 | `find-block` | Find enclosing brace/indent/Ruby block around anchor | |
 | `remove` | Delete a file | |
 | `rename` | Rename (move) a file (`--force` overwrites destination) | |

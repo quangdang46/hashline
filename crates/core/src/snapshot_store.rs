@@ -8,6 +8,8 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use serde::{Deserialize, Serialize};
+
 /// A [`SnapshotStore`] that records nothing and returns nothing.
 ///
 /// Use this when you want hashline to operate without any snapshot caching
@@ -59,7 +61,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// One full-file version observed at a point in time. The tag the model sees is
 /// [`Snapshot::hash`]; recovery replays edits against [`Snapshot::text`].
-#[derive(Debug, Clone)]
+///
+/// `Serialize`/`Deserialize` let the file-backed store ([`FileSnapshotStore`])
+/// persist a snapshot as one JSON document per (path, hash) pair. The
+/// `seen_lines` set serializes as a JSON array; unknown extra fields are
+/// ignored on read so older snapshot files stay loadable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     /// Canonical path this version belongs to.
     pub path: String,
@@ -143,7 +150,8 @@ const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 /// *lexical* — it never touches the filesystem, so it works for paths that
 /// do not exist yet and cannot fail. Two spellings of the same file
 /// (`./a.txt`, `dir/../a.txt`, `a\b.txt` vs `a/b.txt`) share one history.
-fn canonical_key(path: &str) -> String {
+/// Also used by the CLI snapshot commands to predict the stored path.
+pub(crate) fn canonical_key(path: &str) -> String {
     let unified = path.replace('\\', "/");
     let absolute = unified.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
@@ -456,6 +464,362 @@ impl SnapshotStore for InMemorySnapshotStore {
         self.versions.clear();
         self.access_order.clear();
         self.total_bytes = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FileSnapshotStore — durable snapshots (issue #131)
+// ---------------------------------------------------------------------------
+
+/// Environment variable overriding the snapshot directory.
+/// When unset, [`default_snapshot_dir`] is used.
+pub const SNAPSHOT_DIR_ENV: &str = "HASHLINE_SNAPSHOT_DIR";
+
+/// The snapshot directory: `$HASHLINE_SNAPSHOT_DIR` when set and non-empty,
+/// else `~/.hashline/snapshots`, else `<temp>/.hashline/snapshots` when no
+/// home directory can be found. Snapshot files are never written inside a
+/// target file's directory.
+pub fn default_snapshot_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var(SNAPSHOT_DIR_ENV) {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    let base = crate::config::hashline_home_dir().unwrap_or_else(std::env::temp_dir);
+    base.join(".hashline").join("snapshots")
+}
+
+/// On-disk record for one snapshot. `format` versions the file layout so a
+/// future format can be detected and skipped instead of misparsed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SnapshotFile {
+    format: u32,
+    #[serde(flatten)]
+    snapshot: Snapshot,
+}
+
+const SNAPSHOT_FILE_FORMAT: u32 = 1;
+
+/// A [`SnapshotStore`] backed by one JSON file per (path, hash) pair in a
+/// directory, so snapshots survive the process that recorded them.
+///
+/// Layout: `<dir>/<path-digest>-<hash>.json`, where the path digest is the
+/// first 16 hex digits of the xxh3-64 of the canonical path key. The payload
+/// carries the canonical path, the normalized text, the content tag, the
+/// recording timestamp, and the seen-lines set.
+///
+/// The same limits as [`InMemorySnapshotStore`] apply (30 paths, 4 versions
+/// per path, 64 MiB total) and are enforced on `record` by deleting the
+/// oldest snapshot files. Two processes recording different versions of the
+/// same path can briefly exceed the per-path cap — the next record cleans
+/// it up; a cap overshoot is never a correctness issue, only extra disk.
+///
+/// Failure mode is fail-open for reads and fail-loud for writes: a missing
+/// or unparseable snapshot file is treated as "no such snapshot" (a corrupt
+/// file is skipped, never a panic), while I/O errors creating the directory
+/// or writing a snapshot propagate to the caller.
+pub struct FileSnapshotStore {
+    dir: std::path::PathBuf,
+    max_paths: usize,
+    max_versions_per_path: usize,
+    max_total_bytes: usize,
+}
+
+impl FileSnapshotStore {
+    /// Open the store rooted at `dir` (created on first `record`).
+    pub fn new(dir: std::path::PathBuf) -> Self {
+        Self {
+            dir,
+            max_paths: DEFAULT_MAX_PATHS,
+            max_versions_per_path: DEFAULT_MAX_VERSIONS_PER_PATH,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+        }
+    }
+
+    /// Open the store rooted at [`default_snapshot_dir`].
+    pub fn default_dir() -> Self {
+        Self::new(default_snapshot_dir())
+    }
+
+    /// Open the store with custom limits (tests).
+    pub fn with_options(
+        dir: std::path::PathBuf,
+        max_paths: usize,
+        max_versions_per_path: usize,
+        max_total_bytes: usize,
+    ) -> Self {
+        Self {
+            dir,
+            max_paths,
+            max_versions_per_path,
+            max_total_bytes,
+        }
+    }
+
+    /// The directory this store reads and writes.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
+    /// File name for one snapshot: `<path-digest>-<hash>.json`.
+    fn file_name(path: &str, hash: &str) -> String {
+        let key = canonical_key(path);
+        let digest = crate::hash::full_hash_bytes64(key.as_bytes());
+        format!("{digest:016x}-{hash}.json")
+    }
+
+    fn file_path(&self, path: &str, hash: &str) -> std::path::PathBuf {
+        self.dir.join(Self::file_name(path, hash))
+    }
+
+    /// Read one snapshot file; `None` when the file is missing, unreadable,
+    /// or not a well-formed snapshot document of the current format.
+    /// Corrupt files are skipped silently — a damaged snapshot must never
+    /// crash a read or a restore lookup.
+    fn read_file(path: &std::path::Path) -> Option<Snapshot> {
+        let bytes = std::fs::read(path).ok()?;
+        let file: SnapshotFile = serde_json::from_slice(&bytes).ok()?;
+        if file.format != SNAPSHOT_FILE_FORMAT {
+            return None;
+        }
+        Some(file.snapshot)
+    }
+
+    /// All snapshots in the store, newest first. Corrupt files are skipped.
+    pub fn list_all(&self) -> Vec<Snapshot> {
+        let mut out = self.scan_dir("");
+        out.sort_by_key(|a| std::cmp::Reverse(a.recorded_at));
+        out
+    }
+
+    /// Snapshot files in the store whose name starts with `prefix`
+    /// (empty prefix = all files), parsed and returned unsorted.
+    fn scan_dir(&self, prefix: &str) -> Vec<Snapshot> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name.starts_with(prefix) || !name.ends_with(".json") {
+                continue;
+            }
+            if let Some(snapshot) = Self::read_file(&entry.path()) {
+                out.push(snapshot);
+            }
+        }
+        out
+    }
+
+    /// Write one snapshot atomically (temp file + rename in the same
+    /// directory, via the shared helper) and return its tag.
+    fn write_snapshot(&self, snapshot: &Snapshot) -> Result<(), std::io::Error> {
+        std::fs::create_dir_all(&self.dir)?;
+        let file = SnapshotFile {
+            format: SNAPSHOT_FILE_FORMAT,
+            snapshot: snapshot.clone(),
+        };
+        let bytes = serde_json::to_vec(&file)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let path = self.file_path(&snapshot.path, &snapshot.hash);
+        crate::commands::common::atomic_write(&path, &bytes).map_err(|e| match e {
+            crate::error::HashlineError::Io(io) => io,
+            // atomic_write only fails with Io; unreachable in practice.
+            _ => std::io::Error::other(e.to_string()),
+        })
+    }
+
+    /// Delete one snapshot file; missing files are fine.
+    fn delete_snapshot(&self, path: &str, hash: &str) {
+        let _ = std::fs::remove_file(self.file_path(path, hash));
+    }
+
+    /// Enforce the store limits after a record: trim the recorded path to
+    /// `max_versions_per_path` (oldest first), then trim the whole store to
+    /// `max_paths` paths / `max_total_bytes` bytes (oldest paths first,
+    /// never the path just recorded, and never its only version).
+    fn enforce_limits(&self, keep_path: &str) {
+        let keep_key = canonical_key(keep_path);
+        let keep_digest = format!(
+            "{:016x}",
+            crate::hash::full_hash_bytes64(keep_key.as_bytes())
+        );
+        // 1. Per-path version cap: keep the newest versions.
+        let mut versions = self.scan_dir(&keep_digest);
+        versions.sort_by_key(|a| std::cmp::Reverse(a.recorded_at));
+        for stale in versions.iter().skip(self.max_versions_per_path) {
+            self.delete_snapshot(&stale.path, &stale.hash);
+        }
+
+        // 2. Path cap: evict whole oldest paths (never the just-recorded one)
+        // until at most `max_paths` remain.
+        loop {
+            let mut newest_by_path: HashMap<String, u64> = HashMap::new();
+            for s in self.list_all() {
+                let key = canonical_key(&s.path);
+                let newest = newest_by_path.entry(key).or_insert(0);
+                *newest = (*newest).max(s.recorded_at);
+            }
+            if newest_by_path.len() <= self.max_paths {
+                break;
+            }
+            let mut paths: Vec<(String, u64)> = newest_by_path.into_iter().collect();
+            paths.sort_by_key(|a| a.1);
+            let Some((oldest_path, _)) = paths.into_iter().find(|(p, _)| *p != keep_key) else {
+                break;
+            };
+            let digest = format!(
+                "{:016x}",
+                crate::hash::full_hash_bytes64(oldest_path.as_bytes())
+            );
+            for s in self.scan_dir(&digest) {
+                self.delete_snapshot(&s.path, &s.hash);
+            }
+        }
+
+        // 3. Byte cap: delete the oldest snapshots store-wide until under
+        // the cap, never evicting the only version of the just-recorded path.
+        while self.dir_bytes() > self.max_total_bytes {
+            let mut remaining = self.list_all();
+            remaining.sort_by_key(|a| a.recorded_at);
+            let Some(oldest) = remaining.first().cloned() else {
+                break;
+            };
+            if oldest.path == keep_key && self.versions(&keep_key).len() <= 1 {
+                break;
+            }
+            self.delete_snapshot(&oldest.path, &oldest.hash);
+        }
+    }
+
+    /// Total bytes of snapshot files currently in the directory.
+    fn dir_bytes(&self) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                let name = name.to_str()?;
+                if name.ends_with(".json") {
+                    e.metadata().ok().map(|m| m.len() as usize)
+                } else {
+                    None
+                }
+            })
+            .sum()
+    }
+}
+
+impl Default for FileSnapshotStore {
+    fn default() -> Self {
+        Self::default_dir()
+    }
+}
+
+impl SnapshotStore for FileSnapshotStore {
+    fn head(&self, path: &str) -> Option<Snapshot> {
+        self.versions(path).into_iter().next()
+    }
+
+    fn by_hash(&self, path: &str, hash: &str) -> Option<Snapshot> {
+        Self::read_file(&self.file_path(path, hash))
+    }
+
+    fn by_content(&self, path: &str, full_text: &str) -> Option<Snapshot> {
+        let normalized = normalize_contract(full_text);
+        self.versions(path)
+            .into_iter()
+            .find(|s| s.text.as_str() == normalized.as_ref())
+    }
+
+    fn versions(&self, path: &str) -> Vec<Snapshot> {
+        let key = canonical_key(path);
+        let digest = format!("{:016x}", crate::hash::full_hash_bytes64(key.as_bytes()));
+        let mut versions = self.scan_dir(&digest);
+        // The digest is over the canonical key, so every file with this
+        // prefix belongs to this path; sort newest first.
+        versions.sort_by_key(|a| std::cmp::Reverse(a.recorded_at));
+        versions
+    }
+
+    fn record(&mut self, path: &str, full_text: &str, seen_lines: Option<&[usize]>) -> String {
+        let normalized = normalize_contract(full_text);
+        let hash = crate::hash::compute_file_hash(&normalized);
+        let key = canonical_key(path);
+
+        // Read fusion: same content recorded again refreshes recency and
+        // merges seen-lines instead of writing a second file.
+        if let Some(mut existing) = self.by_hash(&key, &hash) {
+            if existing.text.as_str() == normalized.as_ref() {
+                existing.recorded_at = now();
+                merge_seen_lines(&mut existing, seen_lines);
+                if self.write_snapshot(&existing).is_ok() {
+                    return hash;
+                }
+                // Write failed (e.g. read-only dir): fall through and retry
+                // via the fresh-snapshot path below. The tag is returned
+                // either way, matching the trait contract; callers that need
+                // durability (the CLI) verify the snapshot persisted.
+            }
+        }
+
+        let snapshot = Snapshot {
+            path: key,
+            text: normalized.into_owned(),
+            hash: hash.clone(),
+            recorded_at: now(),
+            seen_lines: seen_lines.map(|lines| lines.iter().copied().collect()),
+        };
+        if self.write_snapshot(&snapshot).is_ok() {
+            self.enforce_limits(&snapshot.path);
+        }
+        hash
+    }
+
+    fn record_seen_lines(&mut self, path: &str, hash: &str, lines: &[usize]) {
+        if lines.is_empty() {
+            return;
+        }
+        let Some(mut snapshot) = self.by_hash(path, hash) else {
+            return;
+        };
+        let set = snapshot.seen_lines.get_or_insert_with(HashSet::new);
+        for &line in lines {
+            set.insert(line);
+        }
+        let _ = self.write_snapshot(&snapshot);
+    }
+
+    fn invalidate(&mut self, path: &str) {
+        let key = canonical_key(path);
+        let digest = format!("{:016x}", crate::hash::full_hash_bytes64(key.as_bytes()));
+        for s in self.scan_dir(&digest) {
+            self.delete_snapshot(&s.path, &s.hash);
+        }
+    }
+
+    fn clear(&mut self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.ends_with(".json")
+                && name.len() == 16 + 1 + 4 + 5
+                && name.chars().take(16).all(|c| c.is_ascii_hexdigit())
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 }
 
@@ -848,5 +1212,169 @@ mod tests {
         assert!(a_seen.contains(&10));
         assert!(a_seen.contains(&11));
         assert_eq!(a_seen.len(), 2);
+    }
+
+    // =====================================================================
+    // FileSnapshotStore — durable snapshots (issue #131)
+    // =====================================================================
+
+    fn file_store() -> (tempfile::TempDir, FileSnapshotStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSnapshotStore::new(dir.path().to_path_buf());
+        (dir, store)
+    }
+
+    #[test]
+    fn test_file_store_survives_new_instance() {
+        // Record in one store instance, read it back from a fresh instance
+        // over the same directory — the two-process case.
+        let (dir, mut store) = file_store();
+        let tag = store.record("/tmp/durable.txt", "hello\ndurable\n", Some(&[1]));
+
+        let store2 = FileSnapshotStore::new(dir.path().to_path_buf());
+        let snap = store2.head("/tmp/durable.txt").unwrap();
+        assert_eq!(snap.hash, tag);
+        assert_eq!(snap.text, "hello\ndurable\n");
+        assert_eq!(snap.seen_lines.as_ref().unwrap().len(), 1);
+        assert!(store2.by_hash("/tmp/durable.txt", &tag).is_some());
+        assert!(
+            store2
+                .by_content("/tmp/durable.txt", "hello\ndurable\n")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_file_store_versions_newest_first() {
+        let (_dir, mut store) = file_store();
+        store.record("/tmp/v.txt", "v1", None);
+        store.record("/tmp/v.txt", "v2", None);
+        store.record("/tmp/v.txt", "v3", None);
+
+        let versions = store.versions("/tmp/v.txt");
+        assert_eq!(versions.len(), 3);
+        assert_eq!(versions[0].text, "v3");
+        assert_eq!(versions[2].text, "v1");
+    }
+
+    #[test]
+    fn test_file_store_read_fusion() {
+        let (dir, mut store) = file_store();
+        let t1 = store.record("/tmp/f.txt", "same", Some(&[1]));
+        let t2 = store.record("/tmp/f.txt", "same", Some(&[2]));
+        assert_eq!(t1, t2);
+
+        let store2 = FileSnapshotStore::new(dir.path().to_path_buf());
+        assert_eq!(store2.versions("/tmp/f.txt").len(), 1);
+        let seen = store2.head("/tmp/f.txt").unwrap().seen_lines.unwrap();
+        assert!(seen.contains(&1) && seen.contains(&2));
+    }
+
+    #[test]
+    fn test_file_store_trims_old_versions() {
+        let (_dir, mut store) = file_store_with_options(30, 2, 1024 * 1024);
+        let t1 = store.record("/tmp/t.txt", "v1", None);
+        store.record("/tmp/t.txt", "v2", None);
+        store.record("/tmp/t.txt", "v3", None);
+
+        assert!(store.by_hash("/tmp/t.txt", &t1).is_none());
+        assert_eq!(store.versions("/tmp/t.txt").len(), 2);
+    }
+
+    fn file_store_with_options(
+        max_paths: usize,
+        max_versions: usize,
+        max_bytes: usize,
+    ) -> (tempfile::TempDir, FileSnapshotStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSnapshotStore::with_options(
+            dir.path().to_path_buf(),
+            max_paths,
+            max_versions,
+            max_bytes,
+        );
+        (dir, store)
+    }
+
+    #[test]
+    fn test_file_store_invalidate_and_clear() {
+        let (dir, mut store) = file_store();
+        store.record("/tmp/a.txt", "aaa", None);
+        store.record("/tmp/b.txt", "bbb", None);
+
+        store.invalidate("/tmp/a.txt");
+        assert!(store.head("/tmp/a.txt").is_none());
+        assert!(store.head("/tmp/b.txt").is_some());
+
+        store.clear();
+        assert!(store.head("/tmp/b.txt").is_none());
+        assert!(store.list_all().is_empty());
+        // Only our snapshot files were removed; the directory itself stays.
+        assert!(dir.path().exists());
+    }
+
+    #[test]
+    fn test_file_store_skips_corrupt_files() {
+        let (dir, mut store) = file_store();
+        store.record("/tmp/good.txt", "good", None);
+        // A corrupt snapshot file and an unrelated file must not break
+        // reads or listings.
+        std::fs::write(dir.path().join("0123456789abcdef-1234.json"), b"{not json").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"not a snapshot").unwrap();
+
+        assert!(store.head("/tmp/good.txt").is_some());
+        assert_eq!(store.list_all().len(), 1);
+        assert_eq!(store.list_all()[0].text, "good");
+    }
+
+    #[test]
+    fn test_file_store_record_seen_lines_persists() {
+        let (dir, mut store) = file_store();
+        let tag = store.record("/tmp/sl.txt", "l1\nl2\n", None);
+        store.record_seen_lines("/tmp/sl.txt", &tag, &[1, 2]);
+
+        let store2 = FileSnapshotStore::new(dir.path().to_path_buf());
+        let seen = store2.head("/tmp/sl.txt").unwrap().seen_lines.unwrap();
+        assert!(seen.contains(&1) && seen.contains(&2));
+    }
+
+    #[test]
+    fn test_file_store_normalizes_crlf_and_bom() {
+        let (_dir, mut store) = file_store();
+        store.record("/tmp/crlf.txt", "\u{FEFF}a\r\nb\r\n", None);
+        let snap = store.head("/tmp/crlf.txt").unwrap();
+        assert_eq!(snap.text, "a\nb\n");
+    }
+
+    #[test]
+    fn test_file_store_list_all_sorted_newest_first() {
+        let (_dir, mut store) = file_store();
+        store.record("/tmp/old.txt", "old", None);
+        // Ensure a distinct timestamp for the second record.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        store.record("/tmp/new.txt", "new", None);
+
+        let all = store.list_all();
+        assert_eq!(all.len(), 2);
+        // Newest first (timestamps are ms-resolution; equal timestamps
+        // keep either order, so only assert the ordering invariant).
+        assert!(all[0].recorded_at >= all[1].recorded_at);
+        let paths: Vec<&str> = all.iter().map(|s| s.path.as_str()).collect();
+        assert!(paths.contains(&"/tmp/old.txt") && paths.contains(&"/tmp/new.txt"));
+    }
+
+    #[test]
+    fn test_default_snapshot_dir_env_override() {
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: single-threaded test mutating process env; serial tests
+        // in this module do not touch this variable.
+        unsafe {
+            std::env::set_var(SNAPSHOT_DIR_ENV, dir.path());
+        }
+        let resolved = default_snapshot_dir();
+        unsafe {
+            std::env::remove_var(SNAPSHOT_DIR_ENV);
+        }
+        assert_eq!(resolved, dir.path());
     }
 }
