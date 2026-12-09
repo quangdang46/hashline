@@ -206,17 +206,15 @@ mod tests {
     #[test]
     fn stale_reports_actual_and_fails() {
         let h2 = hh("beta", 2);
-        let wrong = crate::hash::format_short_hash(
-            crate::hash::short_hash_value_indexed("beta", 2) ^ 0x55,
-        );
-        let (out, ok) = verify(
-            "alpha\nbeta\ngamma\n",
-            &[&format!("2:{wrong}")],
-            false,
-        );
+        let wrong =
+            crate::hash::format_short_hash(crate::hash::short_hash_value_indexed("beta", 2) ^ 0x55);
+        let (out, ok) = verify("alpha\nbeta\ngamma\n", &[&format!("2:{wrong}")], false);
         assert!(!ok, "{out}");
         assert!(out.contains("stale=1"), "{out}");
-        assert!(out.contains(&format!("2:{wrong} STALE actual={h2}")), "{out}");
+        assert!(
+            out.contains(&format!("2:{wrong} STALE actual={h2}")),
+            "{out}"
+        );
     }
 
     #[test]
