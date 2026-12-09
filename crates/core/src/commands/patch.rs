@@ -3087,6 +3087,12 @@ mod tests {
             file: path,
             json: false,
             no_cache: false,
+
+            range: None,
+
+            offset: None,
+
+            limit: None,
         };
         let mut r_out = Vec::new();
         let mut r_err = Vec::new();
