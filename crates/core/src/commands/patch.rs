@@ -53,6 +53,12 @@ pub fn run<W: Write, E: Write>(
     // Resolve patch content: `-` reads stdin, `@path` reads file, otherwise use literal.
     let patch_content = resolve_patch_content(&cmd.patch)?;
 
+    // Opt-in file lock (issue #131): acquire before the load so the
+    // guard spans load → apply → write → verify; released on drop,
+    // including every early return below (file ops, empty patch,
+    // streaming fast-path).
+    let _patch_lock = crate::commands::file_lock::acquire_if_requested(&cmd.file, cmd.lock)?;
+
     let fc = FileContent::load(&cmd.file)?;
     let text = &fc.normalized;
     // Structured JSON input (refs #133) lowers to the same `Edit`s as the
@@ -518,8 +524,10 @@ fn write_updated_anchors<W: Write>(
 ///
 /// Residual race: a writer landing between this check and the actual write
 /// is still possible — closing it fully needs OS-level locking (or a
-/// compare-and-swap write), which hashline deliberately does not take.
-/// This narrows the window from "whole patch apply" to a single re-read.
+/// compare-and-swap write). The default path deliberately does not take
+/// a lock; `--lock` (see `file_lock`) holds one across the whole patch
+/// instead. This narrows the window from "whole patch apply" to a single
+/// re-read.
 /// [`write_patch_output`] shrinks it further: `--safe` re-runs this check
 /// inside the persist retry loop, and every mode byte-verifies the file
 /// after writing.
@@ -593,6 +601,8 @@ pub(crate) fn reject_if_source_drifted(
 /// the failure, so no silent OK survives. What cannot be detected is a
 /// writer whose content lands and is itself overwritten before anyone
 /// verifies; see the `fast_write` docs for the torn-read caveat.
+/// Pass `--lock` to close the window entirely: the lock is held across
+/// load → apply → write → verify.
 pub(crate) fn write_patch_output(
     path: &Path,
     final_text: &str,
@@ -3086,6 +3096,7 @@ mod tests {
             verbose: false,
             emit_anchors,
             strict: false,
+            lock: false,
             input_format: crate::cli::InputFormat::Text,
         };
         let mut stdout = Vec::new();
@@ -3119,6 +3130,7 @@ mod tests {
             verbose: false,
             emit_anchors: false,
             strict,
+            lock: false,
             input_format: crate::cli::InputFormat::Text,
         };
         let mut stdout = Vec::new();
@@ -3250,6 +3262,7 @@ mod tests {
             verbose: false,
             emit_anchors: true,
             strict: false,
+            lock: false,
             input_format: crate::cli::InputFormat::Text,
         };
         let mut stdout = Vec::new();
@@ -3506,6 +3519,7 @@ mod tests {
             verbose: false,
             emit_anchors: false,
             strict: false,
+            lock: false,
             input_format: crate::cli::InputFormat::Text,
         };
         let mut stdout = Vec::new();
@@ -3517,6 +3531,93 @@ mod tests {
         );
         super::run(&mut ctx, cmd)?;
         Ok(String::from_utf8(stdout).unwrap())
+    }
+
+    /// Drive the full CLI `patch::run` against a temp file with a
+    /// chosen lock flag; returns stdout and the run result.
+    fn run_patch_locked(
+        dir: &std::path::Path,
+        name: &str,
+        content: &str,
+        patch_text: &str,
+        lock: bool,
+    ) -> (String, Result<(), HashlineError>) {
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        let cmd = crate::cli::PatchCmd {
+            file: path.clone(),
+            patch: patch_text.to_string(),
+            dry_run: false,
+            safe: false,
+            json: false,
+            verbose: false,
+            emit_anchors: false,
+            strict: false,
+            lock,
+            input_format: crate::cli::InputFormat::Text,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = crate::context::CommandContext::new(
+            &mut stdout,
+            &mut stderr,
+            crate::context::OutputMode::Compact,
+        );
+        let result = super::run(&mut ctx, cmd);
+        (String::from_utf8(stdout).unwrap(), result)
+    }
+
+    #[test]
+    fn patch_with_lock_applies_and_releases() {
+        // The lock is held across the patch and released on return, so a
+        // following locked patch on the same file succeeds.
+        let dir = tempfile::tempdir().unwrap();
+        let (out, result) = run_patch_locked(
+            dir.path(),
+            "a.txt",
+            "line1\nline2\n",
+            "SWAP 1:\n+LINE1",
+            true,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(out.starts_with("OK "), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "LINE1\nline2\n"
+        );
+        let (out, result) = run_patch_locked(
+            dir.path(),
+            "a.txt",
+            "LINE1\nline2\n",
+            "SWAP 2:\n+LINE2",
+            true,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(out.starts_with("OK "), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "LINE1\nLINE2\n"
+        );
+    }
+
+    #[test]
+    fn patch_with_lock_contended_fails_file_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "line1\nline2\n").unwrap();
+        // Another holder owns the lock; the patch must fail loudly with
+        // FILE_LOCKED instead of waiting forever or applying anyway.
+        let _holder = crate::commands::file_lock::FileLock::acquire(&path).unwrap();
+        let (_, result) = run_patch_locked(
+            dir.path(),
+            "a.txt",
+            "line1\nline2\n",
+            "SWAP 1:\n+LINE1",
+            true,
+        );
+        let err = result.expect_err("a contended lock must fail, not hang or apply");
+        assert_eq!(err.kind(), "FILE_LOCKED");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "line1\nline2\n");
     }
 
     #[test]
@@ -4224,6 +4325,7 @@ mod tests {
             verbose: false,
             emit_anchors: false,
             strict: false,
+            lock: false,
             input_format: crate::cli::InputFormat::Text,
         };
         let mut stdout = Vec::new();

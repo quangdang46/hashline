@@ -415,6 +415,9 @@ fn daemon_route(command: &Commands) -> Option<(&'static str, Value)> {
                     // The MCP tool calls this `return_updated_anchors`;
                     // the CLI flag/env var is `emit_anchors`.
                     "return_updated_anchors": cmd.emit_anchors,
+                    // Forwarded so a --lock patch routed to the daemon is
+                    // still serialized by the daemon while it applies.
+                    "lock": cmd.lock,
                 }),
             ))
         }
@@ -1107,6 +1110,7 @@ mod tests {
             safe: true,
             emit_anchors: false,
             strict: false,
+            lock: false,
             input_format: hashline::cli::InputFormat::Text,
         });
         assert!(daemon_route(&patch_safe).is_none());
@@ -1180,12 +1184,14 @@ mod tests {
             safe: false,
             emit_anchors: true,
             strict: false,
+            lock: true,
             input_format: hashline::cli::InputFormat::Text,
         });
         let (name, args) = daemon_route(&patch).unwrap();
         assert_eq!(name, "patch");
         assert_eq!(args["dry_run"], true);
         assert_eq!(args["return_updated_anchors"], true);
+        assert_eq!(args["lock"], true);
         assert_eq!(args["file"], "a.txt");
 
         // --json maps onto the tool's json argument on patch/write/read.

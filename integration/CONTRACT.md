@@ -113,6 +113,7 @@ N:hhhh|content              # every line, fresh anchors
 ```
 `write`: `OK <path>#<hash> lines=<n>`. `remove`: `OK <path>`. `rename`: `OK <src>><dst>`.
 `patch --json` `changed` rows are `{type, n, hash, content}` (`deleted` rows are `{type, n}`) — the line-number key is `n` everywhere in JSON output, matching `read`/`search`/`verify`/`updated_anchors`.
+Opt-in file lock: `patch --lock` (or `HASHLINE_LOCK=1`, or MCP `patch` `lock: true`) holds an exclusive lock on the target file across load → apply → write → verify, closing the residual concurrent-write race the drift check cannot. A contended lock fails with `FILE_LOCKED` after ~5s instead of waiting forever. Unix uses `flock`; other platforms use a lockfile in the system temp dir keyed by the canonical path, with stale files (older than 60s) stealable so a lock can never block later patches permanently.
 `find-block`: `OK file=<p> lang=<l> lines=<n> file_lines=<t>` + block lines. Use `--verbose` for the old full-file dumps.
 Errors (stderr, exit 1):
 ```text

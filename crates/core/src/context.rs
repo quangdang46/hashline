@@ -165,6 +165,7 @@ mod tests {
             verbose: false,
             emit_anchors: false,
             strict: false,
+            lock: false,
             input_format: crate::cli::InputFormat::Text,
         });
 

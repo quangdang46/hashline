@@ -61,6 +61,14 @@ pub enum HashlineError {
     #[error("file '{path}' was modified by another process while hashline was writing it")]
     ConcurrentModification { path: String },
 
+    #[error(
+        "file '{path}' is locked by another patch (timed out after {timeout:?} waiting for the lock)"
+    )]
+    FileLocked {
+        path: String,
+        timeout: std::time::Duration,
+    },
+
     #[error("invalid indent amount '{amount}' (expected +N or -N)")]
     InvalidIndentAmount { amount: String },
 
@@ -306,6 +314,9 @@ impl HashlineError {
             HashlineError::ConcurrentModification { .. } => Some(
                 "another process wrote to the file during the operation; re-read it and retry — do not assume your change landed",
             ),
+            HashlineError::FileLocked { .. } => Some(
+                "another patch is holding the lock on this file; wait for it to finish and retry, or drop --lock to run without the lock",
+            ),
             HashlineError::Io(err) => io_hint(err),
             HashlineError::InvalidIndentAmount { .. } => {
                 Some("use an amount like '+4' to indent or '-2' to dedent")
@@ -480,6 +491,7 @@ impl HashlineError {
             HashlineError::StaleAnchor { .. } | HashlineError::StaleHash { .. } => "STALE_ANCHOR",
             HashlineError::StaleFile { .. } => "STALE_FILE",
             HashlineError::ConcurrentModification { .. } => "CONCURRENT_MODIFICATION",
+            HashlineError::FileLocked { .. } => "FILE_LOCKED",
             HashlineError::NoopLoop { .. } => "NOOP_LOOP",
             HashlineError::ClipboardMissingRegister { .. } | HashlineError::ClipboardEmptyAnon => {
                 "CLIPBOARD"
@@ -529,6 +541,7 @@ impl HashlineError {
             | HashlineError::StaleAnchor { .. }
             | HashlineError::StaleFile { .. }
             | HashlineError::ConcurrentModification { .. }
+            | HashlineError::FileLocked { .. }
             | HashlineError::InvalidIndentAmount { .. }
             | HashlineError::InvalidIndentRange { .. }
             | HashlineError::IndentUnderflow { .. }
@@ -840,6 +853,10 @@ mod tests {
             HashlineError::ConcurrentModification {
                 path: "demo.txt".into(),
             },
+            HashlineError::FileLocked {
+                path: "demo.txt".into(),
+                timeout: std::time::Duration::from_secs(5),
+            },
         ];
 
         for error in errors {
@@ -858,6 +875,17 @@ mod tests {
         assert_eq!(error.kind(), "CONCURRENT_MODIFICATION");
         assert_eq!(error.report_url(), None);
         assert!(error.hint().unwrap().contains("another process"));
+    }
+
+    #[test]
+    fn file_locked_kind_and_hint() {
+        let error = HashlineError::FileLocked {
+            path: "demo.txt".into(),
+            timeout: std::time::Duration::from_secs(5),
+        };
+        assert_eq!(error.kind(), "FILE_LOCKED");
+        assert_eq!(error.report_url(), None);
+        assert!(error.hint().unwrap().contains("another patch"));
     }
 
     /// Windows os error 1224 (ERROR_USER_MAPPED_FILE) and the sharing/lock
