@@ -530,7 +530,10 @@ fn classify_stream_ops(
             // byte-identical divergence). Block inserts (`INS.BLK.*`)
             // are classified in the branch above and never reach here.
             if let Some(anchor) = op.insert_anchor() {
-                if block_spans.iter().any(|(s, e)| anchor >= *s && anchor <= *e) {
+                if block_spans
+                    .iter()
+                    .any(|(s, e)| anchor >= *s && anchor <= *e)
+                {
                     return None;
                 }
             }
@@ -862,7 +865,11 @@ impl<'a, W: Write> Emitter<'a, W> {
     /// Flush and return `(written_digest, normalized_digest, anchors)`.
     fn finish(mut self) -> std::io::Result<(u64, u64, Option<Vec<ChangedLine>>)> {
         self.out.flush()?;
-        Ok((self.written.digest(), self.normalized.digest(), self.anchors))
+        Ok((
+            self.written.digest(),
+            self.normalized.digest(),
+            self.anchors,
+        ))
     }
 }
 
@@ -891,9 +898,8 @@ fn emit_ops<W: Write>(
         // atomic, so aborting here leaves the original file untouched
         // — the temp file is discarded.
         if line_no % crate::cancel::CANCEL_CHECK_LINES == 0 {
-            crate::cancel::check_cancelled().map_err(|e| {
-                std::io::Error::new(std::io::ErrorKind::Interrupted, e.to_string())
-            })?;
+            crate::cancel::check_cancelled()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Interrupted, e.to_string()))?;
             crate::cancel::emit_progress(line_no as u64, total as u64);
         }
         if line_no < skip_until {
@@ -907,7 +913,6 @@ fn emit_ops<W: Write>(
                 StreamOp::InsertBefore { line, .. } => *line == line_no,
                 StreamOp::InsertAfter { line, .. } => *line + 1 == line_no,
                 _ => false,
-
             };
             if !in_gap {
                 break;
@@ -925,7 +930,6 @@ fn emit_ops<W: Write>(
                         for text in replacement {
                             em.emit(text)?;
                         }
-
                     }
                     op_idx += 1;
                     // Inserts anchored inside the range (gaps
@@ -934,12 +938,8 @@ fn emit_ops<W: Write>(
                     // the replacement (or at the deletion point).
                     while let Some(op) = ops.get(op_idx) {
                         let in_range = match op {
-                            StreamOp::InsertAfter { line, .. } => {
-                                *line >= start && *line < end
-                            }
-                            StreamOp::InsertBefore { line, .. } => {
-                                *line > start && *line <= end
-                            }
+                            StreamOp::InsertAfter { line, .. } => *line >= start && *line < end,
+                            StreamOp::InsertBefore { line, .. } => *line > start && *line <= end,
                             _ => false,
                         };
                         if !in_range {
@@ -2823,8 +2823,7 @@ mod tests {
     #[test]
     fn stream_dry_run_matches_normal() {
         let content = big_content(150);
-        let patch_text =
-            "SWAP 50..52:\n+a\n+b\n+c\nINS.PRE 51:\n+inside\nSWAP 100:\n+repl100";
+        let patch_text = "SWAP 50..52:\n+a\n+b\n+c\nINS.PRE 51:\n+inside\nSWAP 100:\n+repl100";
         let rows = stream_dry_run(&content, patch_text, "a.txt");
         assert!(rows.is_some(), "dry-run must stream");
         assert_eq!(rows.unwrap(), normal_dry_run(&content, patch_text, "a.txt"));
@@ -2906,9 +2905,10 @@ mod tests {
         let hash = crate::hash::compute_file_hash(&expected_text);
         let mut expected = format!("[{}#{}]\n", path.display(), hash);
         for (i, line) in expected_text.lines().enumerate() {
-            let h = crate::hash::format_short_hash16(
-                crate::hash::short_hash_value16_indexed(line, i + 1),
-            );
+            let h = crate::hash::format_short_hash16(crate::hash::short_hash_value16_indexed(
+                line,
+                i + 1,
+            ));
             expected.push_str(&format!("{}:{}|{}\n", i + 1, h, line));
         }
         assert_eq!(String::from_utf8(stdout).unwrap(), expected);
