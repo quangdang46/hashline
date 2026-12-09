@@ -20,8 +20,8 @@ pub fn run<W: Write, E: Write>(
  line-level file editing. Anchors survive nearby edits because
  they reference content, not line numbers.
 
- ANCHOR FORMAT:    line:hash      e.g.  42:a3
-                   line:hash..line:hash   42:a3..45:b7
+ ANCHOR FORMAT:    line:hash      e.g.  42:a3f9
+                   line:hash..line:hash   42:a3f9..45:b7c2
 
 ────────────────────────  WORKFLOW  ────────────────────────────
 
@@ -30,34 +30,34 @@ pub fn run<W: Write, E: Write>(
     $ hashline read src/auth.js
 
     [src/auth.js#1a2b]
-    1:ee|function verifyToken(token) {
-    2:c6|  const decoded = jwt.verify(token, process.env.SECRET)
-    3:a3|  if (!decoded.exp) throw new TokenError('missing expiry')
-    4:18|  return decoded
-    5:58|}
+    1:ee12|function verifyToken(token) {
+    2:c6d4|  const decoded = jwt.verify(token, process.env.SECRET)
+    3:a3f9|  if (!decoded.exp) throw new TokenError('missing expiry')
+    4:18ab|  return decoded
+    5:58cd|}
 
-    Each line shows its xxh32 hash (e.g. 3:a3). Copy the anchor
+    Each line shows its xxh32 hash (e.g. 3:a3f9). Copy the anchor
     you want to target.
 
  2. PATCH to edit:
 
-    $ hashline patch src/auth.js 'SWAP 3:a3:
+    $ hashline patch src/auth.js 'SWAP 3:a3f9:
     +  if (!decoded || !decoded.exp) throw TokenError("expired")'
 
     Output (compact, agent-first):
     OK src/auth.js#7f2a edits=1 changed=1
-    ~3:b1|  if (!decoded || !decoded.exp) throw TokenError("expired")
+    ~3:b1e4|  if (!decoded || !decoded.exp) throw TokenError("expired")
 
     Use --verbose for full file dump after patch.
     Use --json for structured output with changed lines.
 
  3. FIND-BLOCK to locate structural context:
 
-    $ hashline find-block src/auth.js 3:a3
-    OK file=src/auth.js lang=JavaScript lines=5
-    2:c6|  if (name) {
-    3:db|    console.log("Hello " + name);
-    4:8f|  }
+    $ hashline find-block src/auth.js 3:a3f9
+    OK file=src/auth.js lang=JavaScript lines=5 file_lines=5
+    2:c6d4|  if (name) {
+    3:db12|    console.log("Hello " + name);
+    4:8f34|  }
 
     If the anchor's line number and hash disagree, find-block
     relocates to the line that actually holds the hash: it prints
@@ -112,10 +112,10 @@ pub fn run<W: Write, E: Write>(
   └──────────────┴──────────────────────────────────────────────┘
 
   Notes:
-  • Line hashes are 2 hex chars (e.g. 3:a3) — the #tag on the read
+  • Line hashes are 4 hex chars (e.g. 3:a3f9) — the #tag on the read
     header is a separate 4-hex file hash, not a line anchor.
   • The first payload line may sit on the header line itself:
-    'SWAP 3:a3:+new' works the same as putting '+new' on the next
+    'SWAP 3:a3f9:+new' works the same as putting '+new' on the next
     line (a space before '+' is fine). Additional payload lines
     still go on following lines, one '+' row each.
   • SWAP/DEL with no payload at all deletes the target line(s)
@@ -163,11 +163,11 @@ pub fn run<W: Write, E: Write>(
 
   Payload may start on the header line itself or on following lines:
 
-    $ hashline patch src/auth.js 'SWAP 3:a3:+  if (!decoded || !decoded.exp) throw TokenError("expired")'
+    $ hashline patch src/auth.js 'SWAP 3:a3f9:+  if (!decoded || !decoded.exp) throw TokenError("expired")'
 
     or the multi-line form — one '+' row per payload line:
 
-    $ hashline patch src/auth.js 'SWAP 3:a3:
+    $ hashline patch src/auth.js 'SWAP 3:a3f9:
     +  if (!decoded || !decoded.exp) throw TokenError("expired")'
 
   Only a truly empty body ('SWAP 3:' with nothing after ':')
@@ -177,10 +177,10 @@ pub fn run<W: Write, E: Write>(
 
     $ hashline patch src/auth.js - <<'EOF'
     *** Begin Patch
-    SWAP 5:a1:
+    SWAP 5:a1b2:
     +  const decoded = jwt.verify(token, env.SECRET)
     DEL 9
-    SWAP 12:c3:
+    SWAP 12:c3d8:
     +  return decoded
     *** End Patch
     EOF
@@ -217,6 +217,19 @@ pub fn run<W: Write, E: Write>(
   hashline patch <file> <patch> --emit-anchors  Append fresh anchors (chain edits without re-read; or HASHLINE_RETURN_ANCHORS=1 / MCP return_updated_anchors)
   hashline find-block <f> <a>   --pretty     Pretty-print JSON (with --json)
   hashline write <file> <cont> --force       Overwrite existing file
+  hashline patch <file> <patch> --strict       Reject bare line-number anchors (no hash)
+  hashline patch <file> <patch> --input-format json
+                                             Structured {"operations": [...]} patch (see CONTRACT)
+
+───────────────────  SEARCH / VERIFY / STATS  ────────────────────
+
+  hashline search <file> <pattern> [--regex] [--ignore-case] [--limit N]
+      Find lines by substring or regex; prints N:hhhh anchors.
+  hashline verify <file> N:hhhh ... [--json]
+      Check anchors from an earlier read are still fresh.
+  hashline stats <file> [--json]
+      Cheap file facts: lines, bytes, newline style, BOM, trailing
+      newline. No per-line hashing.
 
 ──────────────────────  DAEMON MODE  ──────────────────────────
 
@@ -235,11 +248,13 @@ pub fn run<W: Write, E: Write>(
 
   hashline mcp
 
-  Runs a stdio JSON-RPC server exposing 6 tools:
+  Runs a stdio JSON-RPC server exposing 8 tools:
     • read       — read file with snapshot hash
     • patch      — apply patch (SWAP/DEL/INS.*/BLK.*)
     • write      — write content to a new file
     • find_block — find enclosing syntactic block
+    • search     — find lines by substring/regex, returns anchors
+    • verify     — check anchors are still fresh
     • remove_file — delete a file
     • rename_file — rename (move) a file
 
@@ -269,7 +284,7 @@ pub fn run<W: Write, E: Write>(
   $ hashline patch config.rs 'SWAP 10:
   +  pub const TIMEOUT: u64 = 5000;'
   OK config.rs#7f2a edits=1 changed=1
-  ~10:b1|  pub const TIMEOUT: u64 = 5000;
+  ~10:b1e4|  pub const TIMEOUT: u64 = 5000;
 
   # Remove a function
   $ hashline patch lib.rs 'DEL.BLK 42'
@@ -284,36 +299,36 @@ pub fn run<W: Write, E: Write>(
   $ hashline patch main.rs 'INS.HEAD:
   +  use std::collections::HashMap;'
   OK main.rs#c3d4 edits=1 changed=1
-  +1:9b|  use std::collections::HashMap;
+  +1:9b12|  use std::collections::HashMap;
 
   # Add debug log after line
   $ hashline patch handler.rs 'INS.POST 12:
   +  log::info!("request processed");'
   OK handler.rs#e5f6 edits=1 changed=1
-  +13:a1|  log::info!("request processed");
+  +13:a1b2|  log::info!("request processed");
 
   # Multi-op patch — use stdin to avoid creating a .patch file
   $ hashline patch model.rs - <<'EOF'
   *** Begin Patch
-  SWAP 20:a1:
+  SWAP 20:a1b2:
   +  pub fn new(name: String) -> Self {
-  SWAP 25:c3:
+  SWAP 25:c3d8:
   +      Self { name, enabled: true }
   +  }
   *** End Patch
   EOF
   OK model.rs#3e5a edits=2 changed=2
-  ~20:f1|  pub fn new(name: String) -> Self {
-  ~25:7c|      Self { name, enabled: true }
+  ~20:f1a2|  pub fn new(name: String) -> Self {
+  ~25:7c3d|      Self { name, enabled: true }
 
   # Chain edits without re-reading: the [file#hash] anchor block after
-  # the summary lists fresh N:hh|content lines — copy anchors from there.
-  $ hashline patch config.rs --emit-anchors 'SWAP 10:c3:
+  # the summary lists fresh N:hhhh|content lines — copy anchors from there.
+  $ hashline patch config.rs --emit-anchors 'SWAP 10:c3d8:
   +  pub const TIMEOUT: u64 = 5000;'
   OK config.rs#9a1b edits=1 changed=1
-  ~10:b1|  pub const TIMEOUT: u64 = 5000;
+  ~10:b1e4|  pub const TIMEOUT: u64 = 5000;
   [config.rs#9a1b]
-  10:b1|  pub const TIMEOUT: u64 = 5000;
+  10:b1e4|  pub const TIMEOUT: u64 = 5000;
 
   # Human-readable output (full file after patch)
   $ hashline patch config.rs --verbose 'SWAP 10:
@@ -322,20 +337,19 @@ pub fn run<W: Write, E: Write>(
   # Structured JSON output
   $ hashline patch config.rs --json 'SWAP 10:
   +  pub const TIMEOUT: u64 = 5000;'
-  {"success":true,"file":"config.rs","hash":"7f2a","edits_applied":1,"changed":[{"type":"modified","line":10,"hash":"b1","content":"  pub const TIMEOUT: u64 = 5000;"}]}
+  {"success":true,"file":"config.rs","hash":"7f2a","edits_applied":1,"changed":[{"type":"modified","n":10,"hash":"b1e4","content":"  pub const TIMEOUT: u64 = 5000;"}]}
 
 ───────────────────────  TIPS  ───────────────────────────────
 
   • Default output is agent-first compact text (token-minimal)
   • Use --verbose for human-readable full file dump after mutations
   • Use --json for structured output with changed lines array
-    (patch "changed[]" entries use {"type","line","hash","content"};
-    anchor arrays like read "lines"/"updated_anchors" use
-    {"n","hash","content"} — note the line-number key differs)
+    (patch "changed[]" entries use {"type","n","hash","content"},
+    same as anchor arrays like read "lines"/"updated_anchors")
   • Always read before editing — anchors change when files change
   • --emit-anchors (or MCP return_updated_anchors) appends fresh anchors so follow-up patches skip the re-read
   • Use --dry-run to preview patches before writing
-  • An anchor like "42:a3" refers to line 42 with a 2-hex xxh32 hash
+  • An anchor like "42:a3f9" refers to line 42 with a 4-hex xxh32 hash
   • If an anchor fails, re-read the file for fresh hashes
   • For block ops, hashline picks a strategy by extension:
       .rs .js .ts .go .java .c .cpp .h .cs → brace-balanced { }
@@ -345,8 +359,9 @@ pub fn run<W: Write, E: Write>(
     All are heuristics (best-effort), not a real parser.
   • Block-op strategy is chosen by file extension; extensionless or
     unrecognized names get the default (brace → indent) heuristics
-  • Default writes are direct (fast, not crash-safe); --safe uses
-    atomic temp-file + fsync
+  • Default writes are direct (fast, not crash-safe), except the
+    streaming patch fast-path, which always writes atomically;
+    --safe uses atomic temp-file + fsync
   • Use write to create new files: hashline write <file> <content>
   • Remove/rename files with dedicated commands:
       hashline remove <file>   /   hashline rename <old> <new>
