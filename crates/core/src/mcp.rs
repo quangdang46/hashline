@@ -1800,11 +1800,15 @@ fn content_length_of(line: &str) -> Option<Result<usize, String>> {
     }
     let value = value.trim();
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return Some(Err(format!("parse error: invalid Content-Length value {value:?}")));
+        return Some(Err(format!(
+            "parse error: invalid Content-Length value {value:?}"
+        )));
     }
     match value.parse::<usize>() {
         Ok(n) => Some(Ok(n)),
-        Err(_) => Some(Err(format!("parse error: Content-Length value {value:?} is too large"))),
+        Err(_) => Some(Err(format!(
+            "parse error: Content-Length value {value:?} is too large"
+        ))),
     }
 }
 
@@ -1867,7 +1871,12 @@ fn next_message<R: BufRead>(reader: &mut R) -> MessageRead {
         }
     }
     let mut body = Vec::new();
-    if reader.by_ref().take(len as u64).read_to_end(&mut body).is_err() {
+    if reader
+        .by_ref()
+        .take(len as u64)
+        .read_to_end(&mut body)
+        .is_err()
+    {
         return MessageRead::Eof;
     }
     if body.len() < len {
@@ -1875,9 +1884,9 @@ fn next_message<R: BufRead>(reader: &mut R) -> MessageRead {
     }
     match String::from_utf8(body) {
         Ok(text) => MessageRead::Message(text),
-        Err(_) => MessageRead::SoftError(
-            "parse error: framed message is not valid UTF-8".to_string(),
-        ),
+        Err(_) => {
+            MessageRead::SoftError("parse error: framed message is not valid UTF-8".to_string())
+        }
     }
 }
 
@@ -3617,9 +3626,7 @@ mod tests {
         let changed = r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#;
         let resp = r#"{"jsonrpc":"2.0","id":"hashline-roots-1","result":{"roots":[]}}"#;
         let mut input = format!("Content-Length: {}\r\n\r\n{changed}", changed.len()).into_bytes();
-        input.extend_from_slice(
-            format!("Content-Length: {}\r\n\r\n{resp}", resp.len()).as_bytes(),
-        );
+        input.extend_from_slice(format!("Content-Length: {}\r\n\r\n{resp}", resp.len()).as_bytes());
         let (requests, errors, responses, stale) = drive_read_requests(&input);
         assert!(requests.is_empty());
         assert!(errors.is_empty(), "{errors:?}");
