@@ -1,5 +1,3 @@
-#[cfg(unix)]
-use std::io::BufRead;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
@@ -626,49 +624,52 @@ pub fn run<W: Write, E: Write>(
 
 /// Handle a single Unix socket connection: read JSON-RPC lines,
 /// process each, write response back.
+///
+/// Same three-thread transport as the stdio server (`mcp::run`, issue
+/// #133): a reader thread consumes input — so `notifications/cancelled`
+/// reaches the cancellation registry while another request is
+/// executing — the main thread executes one request at a time, and a
+/// writer thread owns the socket and writes responses and progress
+/// notifications as they arrive.
 #[cfg(unix)]
-fn handle_unix(mut stream: std::os::unix::net::UnixStream) -> io::Result<()> {
-    // Use a separate reference for reading to avoid borrowing conflicts
+fn handle_unix(stream: std::os::unix::net::UnixStream) -> io::Result<()> {
     let mut session = mcp::Session::new();
-    let mut line = String::new();
+    let (out_tx, writer) = mcp::spawn_writer(stream.try_clone()?);
+    let (req_tx, req_rx) = std::sync::mpsc::channel::<mcp::Incoming>();
     let mut reader = io::BufReader::new(stream.try_clone()?);
+    std::thread::spawn(move || mcp::read_requests(&mut reader, req_tx));
 
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break; // connection closed
-        }
-
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let request: mcp::JsonRpcRequest = match serde_json::from_str(trimmed) {
-            Ok(req) => req,
-            Err(error) => {
-                mcp::write_error(
-                    &mut stream,
-                    None,
-                    -32700,
-                    &format!("parse error: {error}"),
-                    None,
-                )?;
-                continue;
+    for incoming in req_rx {
+        match incoming {
+            mcp::Incoming::ParseError(msg) => {
+                let response = mcp::JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: Some(serde_json::Value::Null),
+                    result: None,
+                    error: Some(mcp::JsonRpcError {
+                        code: -32700,
+                        message: msg,
+                        data: None,
+                    }),
+                };
+                if out_tx.send(mcp::response_line(&response)).is_err() {
+                    break;
+                }
             }
-        };
-
-        if request.id.is_none() {
-            continue;
+            mcp::Incoming::Request(request) => {
+                let token = mcp::progress_token_of(&request);
+                crate::cancel::begin_request(request.id.as_ref(), token, Some(out_tx.clone()));
+                let response = mcp::handle_request(&request, &mut session);
+                crate::cancel::end_request();
+                if out_tx.send(mcp::response_line(&response)).is_err() {
+                    break;
+                }
+            }
         }
-
-        let response = mcp::handle_request(&request, &mut session);
-        serde_json::to_writer(&mut stream, &response)?;
-        stream.write_all(b"\n")?;
-        stream.flush()?;
     }
 
+    drop(out_tx);
+    let _ = writer.join();
     Ok(())
 }
 
@@ -723,22 +724,40 @@ fn handle_http(mut stream: TcpStream, token: &str) -> io::Result<()> {
         }
     };
 
-    // JSON-RPC notifications carry no `id` and expect no response. Mirror
-    // the Unix path (`handle_unix`): skip them entirely — otherwise a
-    // bare `tools/call`/`patch` notification would execute mutations over
-    // HTTP with no response channel to report the outcome.
+    // JSON-RPC notifications carry no `id` and expect no response.
+    // `notifications/cancelled` is recorded in the cancellation
+    // registry (issue #133) — a client cancelling a request over HTTP
+    // still lands — and other notifications are skipped, as before:
+    // a bare `tools/call`/`patch` notification would otherwise execute
+    // mutations over HTTP with no response channel to report the
+    // outcome.
     if request.id.is_none() {
+        let _ = mcp::handle_notification(&request);
         return Ok(());
     }
 
+    let token = mcp::progress_token_of(&request);
+    // No sink over HTTP: one response per request, so progress
+    // notifications have nowhere to go (issue #133). Cancellation is
+    // still honoured — the registry is checked before execution.
+    crate::cancel::begin_request(request.id.as_ref(), token, None);
     let response = if request.method == "tools/call"
         || request.method == "tools/list"
         || request.method == "resources/list"
         || request.method == "resources/read"
+        || request.method == "prompts/list"
+        || request.method == "prompts/get"
         || request.method == "initialize"
         || request.method == "ping"
     {
         mcp::handle_request(&request, &mut session)
+    } else if request.id.as_ref().is_some_and(crate::cancel::is_request_cancelled) {
+        // A request cancelled before execution answers -32800 without
+        // running (issue #133).
+        if let Some(id) = request.id.as_ref() {
+            crate::cancel::clear_request(id);
+        }
+        mcp::cancelled_response(request.id.clone())
     } else {
         // Handle CLI commands through the socket
         let command_name = request.method.as_str();
@@ -764,6 +783,7 @@ fn handle_http(mut stream: TcpStream, token: &str) -> io::Result<()> {
             },
         }
     };
+    crate::cancel::end_request();
 
     let body_out = serde_json::to_string(&response).unwrap_or_default();
     let http_resp = format!(
