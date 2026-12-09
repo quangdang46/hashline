@@ -6,7 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -972,9 +972,11 @@ impl IdempotencyCache {
     }
 }
 
-static IDEMPOTENT_PATCHES: Mutex<IdempotencyCache> = Mutex::new(IdempotencyCache {
-    entries: HashMap::new(),
-    order: VecDeque::new(),
+static IDEMPOTENT_PATCHES: LazyLock<Mutex<IdempotencyCache>> = LazyLock::new(|| {
+    Mutex::new(IdempotencyCache {
+        entries: HashMap::new(),
+        order: VecDeque::new(),
+    })
 });
 
 /// `patch` tool entry point with the `patch` / `operations` mutual
