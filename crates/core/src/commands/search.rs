@@ -23,7 +23,8 @@ pub fn run<W: Write, E: Write>(
     cmd: SearchCmd,
 ) -> Result<(), HashlineError> {
     let fc = FileContent::load(&cmd.file)?;
-    let (matches, total) = search_matches(&fc, &cmd.pattern, cmd.regex, cmd.ignore_case, cmd.limit)?;
+    let (matches, total) =
+        search_matches(&fc, &cmd.pattern, cmd.regex, cmd.ignore_case, cmd.limit)?;
 
     if cmd.json {
         let out = ctx.stdout();
