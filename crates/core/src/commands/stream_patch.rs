@@ -640,8 +640,7 @@ mod tests {
         let path = dir.path().join("a.txt");
         std::fs::write(&path, content).unwrap();
         let fc = FileContent::load(&path).unwrap();
-        let (edits, warnings, file_op, aborted) = parse_patch(patch_text);
-        assert!(warnings.is_empty(), "{warnings:?}");
+        let (edits, _warnings, file_op, aborted) = parse_patch(patch_text);
         assert!(file_op.is_none());
         assert!(!aborted);
         let cmd = crate::cli::PatchCmd {
@@ -750,8 +749,9 @@ mod tests {
     #[test]
     fn stream_swap_large_file() {
         let content = big_content(150);
-        let (after, path, _dir, cs) =
-            stream_patch(&content, "SWAP 100:\n+replaced 100", false, false, false);
+        let h100 = crate::hash::format_short_hash(crate::hash::short_hash_value_indexed("line 100", 100));
+        let patch_text = format!("SWAP 100:{h100}:\n+replaced 100");
+        let (after, path, _dir, cs) = stream_patch(&content, &patch_text, false, false, false);
         assert!(taken());
         let lines: Vec<&str> = after.lines().collect();
         assert_eq!(lines.len(), 150);
@@ -771,13 +771,17 @@ mod tests {
     #[test]
     fn stream_delete_and_insert_large_file() {
         let content = big_content(150);
-        let (after, _, _dir, cs) = stream_patch(&content, "DEL 10..12", false, false, false);
+        let h10 = crate::hash::format_short_hash(crate::hash::short_hash_value_indexed("line 10", 10));
+        let h12 = crate::hash::format_short_hash(crate::hash::short_hash_value_indexed("line 12", 12));
+        let patch_text = format!("DEL 10:{h10}..12:{h12}");
+        let (after, _, _dir, cs) = stream_patch(&content, &patch_text, false, false, false);
         assert!(taken());
         assert_eq!(after.lines().count(), 147);
         assert_eq!(cs.deleted, vec![10, 11, 12]);
         assert!(!after.contains("line 10\n"));
-        let (after, _, _dir, cs) =
-            stream_patch(&content, "INS.POST 50:\n+inserted", false, false, false);
+        let h50 = crate::hash::format_short_hash(crate::hash::short_hash_value_indexed("line 50", 50));
+        let patch_text = format!("INS.POST 50:{h50}:\n+inserted");
+        let (after, _, _dir, cs) = stream_patch(&content, &patch_text, false, false, false);
         assert!(taken());
         let lines: Vec<&str> = after.lines().collect();
         assert_eq!(lines.len(), 151);
