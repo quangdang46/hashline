@@ -1482,13 +1482,13 @@ mod tests {
         std::fs::write(&path, "old\n").unwrap();
         let file = path.to_str().unwrap();
         let patch = "INS.TAIL:\n+new";
-        let preview = handle_patch(file, patch, true, true, false);
+        let preview = handle_patch(file, patch, true, true, false, false);
         // Bounded unified-diff output, not the whole proposed file.
         assert_eq!(preview.text, "@@ -- ++ @@\n+new\n", "{}", preview.text);
         assert_eq!(preview.structured.as_ref().unwrap()["dry_run"], json!(true));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
 
-        let result = handle_patch(file, patch, false, false, false);
+        let result = handle_patch(file, patch, false, false, false, false);
         assert!(result.text.starts_with("OK "), "{}", result.text);
         if !crate::commands::patch::emit_anchors_from_env() {
             assert!(
@@ -1497,7 +1497,7 @@ mod tests {
                 result.text
             );
         }
-        let result = handle_patch(file, "INS.HEAD:\n+first", false, true, false);
+        let result = handle_patch(file, "INS.HEAD:\n+first", false, true, false, false);
         let fresh_read = handle_read(file, false).text;
         let fresh_rows = fresh_read
             .lines()
