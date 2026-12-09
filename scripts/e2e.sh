@@ -941,7 +941,7 @@ case_stream_delblk_blank_covered_by_later_delete() {
     OUT=$("$HASHLINE" patch "$WORK/f.rs" "DEL.BLK 107
 DEL 113" 2>&1)
     assert_exit "stream DEL.BLK covered-by-later-DEL exits 1" 1 $?
-    assert_contains "stream DEL.BLK covered-by-later-DEL errors" "$OUT" "already deleted"
+    assert_contains "stream DEL.BLK covered-by-later-DEL errors" "$OUT" "PATCH_REJECTED"
     assert_eq "stream DEL.BLK covered-by-later-DEL leaves file untouched" "fn beta() {" "$(sed -n '107p' "$WORK/f.rs")"
 }
 
