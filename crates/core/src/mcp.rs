@@ -994,8 +994,8 @@ fn handle_write(file: &str, content: &str, force: bool, json: bool) -> ToolOutpu
         disk_content.insert_str(0, &bom);
     }
 
-    let write_result = crate::commands::common::fast_write(path, disk_content.as_bytes())
-        .and_then(|()| {
+    let write_result =
+        crate::commands::common::fast_write(path, disk_content.as_bytes()).and_then(|()| {
             // Byte-exact post-write check: a concurrent overwrite is reported as
             // CONCURRENT_MODIFICATION, never a silent OK.
             crate::commands::common::verify_written_bytes(path, disk_content.as_bytes())
