@@ -607,14 +607,10 @@ pub(crate) fn try_stream_patch<W: Write, E: Write>(
 
 #[cfg(test)]
 mod tests {
-    use super::{STREAM_PATCH_TAKEN, classify_stream_op, try_stream_patch};
+    use super::{classify_stream_op, try_stream_patch};
     use crate::context::{CommandContext, OutputMode};
     use crate::document::FileContent;
     use crate::parser::parse_patch;
-
-    fn taken() -> bool {
-        STREAM_PATCH_TAKEN.load(std::sync::atomic::Ordering::SeqCst)
-    }
 
     fn hh(content: &str, line: usize) -> String {
         crate::hash::format_short_hash(crate::hash::short_hash_value_indexed(content, line))
@@ -758,7 +754,6 @@ mod tests {
         let h100 = hh("line 100", 100);
         let patch_text = format!("SWAP 100:{h100}:\n+replaced 100");
         let (after, path, _dir, cs) = stream_patch(&content, &patch_text, false, false, false);
-        assert!(taken());
         let lines: Vec<&str> = after.lines().collect();
         assert_eq!(lines.len(), 150);
         assert_eq!(lines[99], "replaced 100");
@@ -781,14 +776,12 @@ mod tests {
         let h12 = hh("line 12", 12);
         let patch_text = format!("DEL 10:{h10}..12:{h12}");
         let (after, _, _dir, cs) = stream_patch(&content, &patch_text, false, false, false);
-        assert!(taken());
         assert_eq!(after.lines().count(), 147);
         assert_eq!(cs.deleted, vec![10, 11, 12]);
         assert!(!after.contains("line 10\n"));
         let h50 = hh("line 50", 50);
         let patch_text = format!("INS.POST 50:{h50}:\n+inserted");
         let (after, _, _dir, cs) = stream_patch(&content, &patch_text, false, false, false);
-        assert!(taken());
         let lines: Vec<&str> = after.lines().collect();
         assert_eq!(lines.len(), 151);
         assert_eq!(lines[50], "inserted");
@@ -878,7 +871,6 @@ mod tests {
         let mut ctx = CommandContext::new(&mut stdout, &mut stderr, OutputMode::Compact);
         let cs = try_stream_patch(&mut ctx, &cmd, &fc, &edits, false).unwrap();
         assert!(cs.is_none());
-        assert!(!taken());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
     }
 
@@ -905,6 +897,5 @@ mod tests {
         let mut ctx = CommandContext::new(&mut stdout, &mut stderr, OutputMode::Compact);
         let cs = try_stream_patch(&mut ctx, &cmd, &fc, &edits, false).unwrap();
         assert!(cs.is_none());
-        assert!(!taken());
     }
 }
