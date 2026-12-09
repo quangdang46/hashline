@@ -14,7 +14,7 @@
 </div>
 
 **Hash-anchored file editing for Claude Code, AI coding agents, and patch-safe automation.**  
-Every line gets a stable xxh32 hash (`42:a3`). Patch by anchor, not by fragile text match. Stale reads are caught and rejected before they corrupt your work.
+Every line gets a stable xxh32 hash (`42:a3f9`). Patch by anchor, not by fragile text match. Stale reads are caught and rejected before they corrupt your work.
 
 <div align="center">
 
@@ -28,7 +28,7 @@ curl -fsSL "https://raw.githubusercontent.com/quangdang46/hashline/main/install.
 
 ## 🤖 Agent Quickstart (MCP / Robot Mode)
 
-hashline ships a 6-tool MCP server that works with Claude Code, Codex, Cursor, Windsurf, Gemini CLI, and OpenCode. The installer auto-configures it.
+hashline ships an 8-tool MCP server that works with Claude Code, Codex, Cursor, Windsurf, Gemini CLI, and OpenCode. The installer auto-configures it.
 
 ```bash
 # MCP stdio server (auto-wired by installer)
@@ -38,10 +38,10 @@ hashline mcp
 hashline read src/auth.js
 
 # Patch by anchor — survives nearby edits (compact output)
-hashline patch src/auth.js 'SWAP 2:b2:
+hashline patch src/auth.js 'SWAP 2:b2c4:
 +  const decoded = jwt.verify(token, env.SECRET)'
 # OK src/auth.js#7f2a edits=1 changed=1
-# ~2:f9|  const decoded = jwt.verify(token, env.SECRET)
+# ~2:f9a1|  const decoded = jwt.verify(token, env.SECRET)
 
 # Dry-run before applying
 hashline patch src/auth.js 'DEL 3' --dry-run
@@ -81,7 +81,7 @@ AI coding agents (`str_replace`, `sed`, bespoke edit LLM tools) routinely botch 
 | **Stable anchors** | xxh32 hashes survive nearby edits; re-targeting is one anchor change |
 | **Stale-read detection** | Hard error if file changed between read and patch |
 | **Block-aware ops** | `SWAP.BLK` / `DEL.BLK` / `INS.BLK.POST` / `INS.BLK.PRE` for brace-delimited, indent-based, and Ruby `def…end` blocks (heuristic, best-effort) |
-| **Crash-safe writes** | `--safe` = atomic temp file + fsync (default is a fast direct write) |
+| **Crash-safe writes** | `--safe` = atomic temp file + fsync (default is a fast direct write; the streaming patch fast-path always writes atomically, even without `--safe`) |
 | **Multi-op patches** | Several SWAP/DEL/INS in one pass via stdin pipe |
 | **MCP server** | 8-tool stdio MCP for Claude Code, Codex, Cursor, and friends |
 | **Daemon mode** | Background JSON-RPC over Unix socket or HTTP |
@@ -91,14 +91,14 @@ AI coding agents (`str_replace`, `sed`, bespoke edit LLM tools) routinely botch 
 
 | Dimension | hashline | `str_replace` (built-in) | `sed` |
 |-----------|----------|--------------------------|-------|
-| **Stable anchors** | ✅ xxh32 hash `42:a3` | ❌ Exact text match | ❌ Fragile regex |
+| **Stable anchors** | ✅ xxh32 hash `42:a3f9` | ❌ Exact text match | ❌ Fragile regex |
 | **Stale-read detection** | ✅ Hard error on mismatch | ❌ Applies blindly | ❌ Applies blindly |
 | **Block replacement** | ✅ SWAP.BLK / DEL.BLK / INS.BLK.* | ❌ Line-granularity | ❌ Line-granularity |
 | **Crash-safe writes** | ✅ `--safe` opt-in (temp file + fsync); default is direct write | ✅ Temp file + rename | ❌ In-place (torn writes possible) |
 | **Multi-op batches** | ✅ stdin `*** Begin Patch` | ❌ One replacement per call | ✅ `-e` flag chaining |
 | **Dry-run preview** | ✅ `--dry-run` with diff | ❌ Not supported | ❌ Not supported |
 | **MCP server** | ✅ `hashline mcp` (8 tools) | N/A | N/A |
-| **Setup** | Single Rust binary ~280 µs anchor resolution | Built into agent | POSIX standard | |
+| **Setup** | Single Rust binary | Built into agent | POSIX standard | |
 
 ---
 
@@ -108,23 +108,23 @@ AI coding agents (`str_replace`, `sed`, bespoke edit LLM tools) routinely botch 
 # 1. Read a file — every line gets a hash
 hashline read src/app.ts
 # [src/app.ts#1A2B]
-# 1:a1|import { verify } from 'jwt'
-# 2:b2|const token = req.headers.authorization
-# 3:c3|if (!verify(token, SECRET)) throw 401
-# 4:d4|return decode(token)
+# 1:a1b2|import { verify } from 'jwt'
+# 2:b2c4|const token = req.headers.authorization
+# 3:c3d8|if (!verify(token, SECRET)) throw 401
+# 4:d4e5|return decode(token)
 
 # 2. Build a patch using the anchor (compact output)
-hashline patch src/app.ts 'SWAP 3:c3:
+hashline patch src/app.ts 'SWAP 3:c3d8:
 +  if (!token) throw new AuthError("missing token")'
 # OK src/app.ts#7f2a edits=1 changed=1
-# ~3:e5|  if (!token) throw new AuthError("missing token")
+# ~3:e5f6|  if (!token) throw new AuthError("missing token")
 
 # 3. Human-readable mode (full file after patch)
-hashline patch src/app.ts --verbose 'SWAP 4:d4:
+hashline patch src/app.ts --verbose 'SWAP 4:d4e5:
 +  return decode(token)'
 
 # 4. Structured JSON output
-hashline patch src/app.ts --json 'SWAP 3:c3:
+hashline patch src/app.ts --json 'SWAP 3:c3d8:
 +  if (!token) throw new AuthError("missing token")'
 ```
 
@@ -194,7 +194,7 @@ they never reimplement hashing, staleness detection, or merge recovery in TypeSc
 
 The [`hashline-pi`](https://www.npmjs.com/package/hashline-pi) extension replaces pi's built-in
 file tools with the full hashline surface — anchors on every read, stale-safe batched edits,
-tree-sitter block ops, and colored diffs in the TUI.
+block ops, and colored diffs in the TUI.
 
 ```bash
 # 1. Install the binary first (the package is a thin wrapper — it does not bundle it)
@@ -264,8 +264,11 @@ EOF
 | Command | Description | See also |
 |---|---|---|
 | `read` | Read file with `[path#HASH]` + `LINE:hash|content` | `hashline guide` |
-| `patch` | Apply SWAP/DEL/INS/BLK edits and file-level `REM`/`MV` ops | `hashline guide` → _Patch Operations_ |
+| `patch` | Apply SWAP/DEL/INS/BLK edits and file-level `REM`/`MV` ops (`--strict` rejects bare anchors, `--input-format json` takes structured ops) | `hashline guide` → _Patch Operations_ |
 | `write` | Write content to a new file (`--force` overwrites) | |
+| `search` | Find lines by substring/regex, returns `N:hhhh` anchors | |
+| `verify` | Check anchors from an earlier read are still fresh | |
+| `stats` | Cheap file facts (lines, bytes, newline style, BOM) — no per-line hashing | |
 | `find-block` | Find enclosing brace/indent/Ruby block around anchor | |
 | `remove` | Delete a file | |
 | `rename` | Rename (move) a file (`--force` overwrites destination) | |
@@ -282,13 +285,13 @@ EOF
 ┌─────────────────────────────┐
 │ 1. hashline read            │
 │    [file#1A2B]              │
-│    1:a1|content             │
+│    1:a1b2|content           │
 └──────────────┬──────────────┘
                │ copy anchor
                ▼
 ┌─────────────────────────────┐
 │ 2. Build patch string       │
-│    SWAP 2:b2:               │
+│    SWAP 2:b2c4:             │
 │    + new content            │
 └──────────────┬──────────────┘
                │
@@ -301,8 +304,9 @@ EOF
                ▼
 ┌─────────────────────────────┐
 │ 4. File updated             │
-│    (direct write; --safe    │
-│     for atomic temp+rename) │
+│    (direct write; atomic    │
+│     temp+rename under --safe │
+│     or the streaming path)  │
 └─────────────────────────────┘
 ```
 
@@ -350,7 +354,7 @@ INS.POST 2:
 |---|---|---|
 | `I/O error: No such file or directory` | Path does not exist | Check path + permissions |
 | `line 2 content changed since last read` | File modified after `read` | `hashline read <file>` retry patch |
-| `hash 'ff' not found in demo.txt` | Anchor copied from wrong/stale read | Re-read + copy fresh hash |
+| `hash 'ff12' not found in demo.txt` | Anchor copied from wrong/stale read | Re-read + copy fresh hash |
 | `hash 'abcd' matches 2 lines` | 4-hex hash collides with another line (rare) | Use line-qualified `2:abcd` anchor |
 
 ---
@@ -361,6 +365,6 @@ INS.POST 2:
 
 **Can I use `hashline` as a daemon?** Yes — `hashline serve` runs a background daemon that accepts JSON-RPC over Unix socket (default: `~/.hashline/daemon.sock`) or HTTP (`--http 17300`). Set `HASHLINE_URL` to route CLI calls through it.
 
-**Is it fast?** Yes — measured on `hashline 0.9.23` (Windows, release build): startup ~8 ms, `read` of a 500k-line file ~170 ms, single-line `patch` ~400 ms, `patch --dry-run` on 500k lines ~355 ms with bounded memory (no diff blowup). Full numbers and reproduction steps: `bench-results/bench-2026-11-09.md` via `scripts/bench-features.sh`. Anchor resolution itself is microseconds — file I/O dominates at scale, not hashing.
+**Is it fast?** Yes — measured on `hashline 0.9.23` (Windows, release build): startup ~8 ms, `read` of a 500k-line file ~170 ms, single-line `patch` ~400 ms, `patch --dry-run` on 500k lines ~355 ms with bounded memory (no diff blowup). Full numbers and reproduction steps: `bench-results/bench-2026-11-09.md` via `scripts/bench-features.sh`. These are pre-#134 baseline numbers (v0.9.23, Nov 2026) — the windowed-hashing, load, and streaming patch fast-paths landed since then change patch timings, and no fresh benchmark has been published yet. Anchor resolution itself is microseconds — file I/O dominates at scale, not hashing.
 
 **What about tree-sitter?** `hashline` does **not** use tree-sitter. Block resolution is purely syntactic (brace depth, indentation, `end` keyword). This keeps the binary small and startup instant.

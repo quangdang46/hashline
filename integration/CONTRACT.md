@@ -24,7 +24,7 @@ N:hhhh|content
 
 ### `--json`
 ```json
-{ "hash": "5db5", "path": "/abs/or/rel", "lines": [{"n":1,"hash":"9b","content":"..."}, ...] }
+{ "hash": "5db5", "path": "/abs/or/rel", "lines": [{"n":1,"hash":"9b12","content":"..."}, ...] }
 ```
 `lines` omit the trailing empty line of a newline-terminated file. `hash` is the file tag.
 
@@ -113,7 +113,7 @@ N:hhhh|content              # every line, fresh anchors
 ```
 `write`: `OK <path>#<hash> lines=<n>`. `remove`: `OK <path>`. `rename`: `OK <src>><dst>`.
 `patch --json` `changed` rows are `{type, n, hash, content}` (`deleted` rows are `{type, n}`) — the line-number key is `n` everywhere in JSON output, matching `read`/`search`/`verify`/`updated_anchors`.
-`find-block`: `OK file=<p> lang=<l> lines=<n>` + block lines. Use `--verbose` for the old full-file dumps.
+`find-block`: `OK file=<p> lang=<l> lines=<n> file_lines=<t>` + block lines. Use `--verbose` for the old full-file dumps.
 Errors (stderr, exit 1):
 ```text
 ERR KIND key=val...
@@ -138,7 +138,7 @@ deliberately, so do not treat its absence as an error. It never appears on its o
 
 ### Stale anchor (the critical case — verbose form; compact is `ERR STALE_ANCHOR file= line= expected= actual=`)
 ```text
-Error: line 2 content changed since last read in <path> (expected hash 5b, got 38)
+Error: line 2 content changed since last read in <path> (expected hash 5b12, got 38f9)
 Hint: re-read the file with `hashline read <file>`; ...
 ```
 
