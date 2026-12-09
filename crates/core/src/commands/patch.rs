@@ -28,8 +28,10 @@ thread_local! {
 }
 
 /// Record an apply-time warning: echo it to stderr for CLI users and queue
-/// it for embedders that drain [`take_apply_warnings`].
-fn emit_apply_warning(warning: &str) {
+/// it for embedders that drain [`take_apply_warnings`]. `pub(crate)` so
+/// the streaming fast-path can emit the boundary-echo warnings it
+/// collects while classifying block swaps.
+pub(crate) fn emit_apply_warning(warning: &str) {
     eprintln!("warning: {warning}");
     APPLY_WARNINGS.with(|sink| sink.borrow_mut().push(warning.to_string()));
 }
