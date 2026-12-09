@@ -3,12 +3,17 @@
 //! Runs over stdio and exposes hashline operations as MCP tools, plus
 //! files as `hashline://file/<path>` resources (resources/list,
 //! resources/read). Supports: initialize, tools/list, tools/call for
-//! all hashline operations.
+//! all hashline operations, prompts, cancellation, progress — and, when
+//! the client declares the roots capability, the server asks the client
+//! for its workspace roots (`roots/list`) and scopes `resources/list`
+//! to them (see the roots section below).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
-use std::path::Path;
-use std::sync::{LazyLock, Mutex, mpsc};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -151,6 +156,12 @@ resources/read returns the same anchored [path#HASH] + N:hhhh|content
 listing as read, so its anchors can be used in patch directly. The path
 in a URI is percent-encoded (#, ?, spaces and non-ASCII as %XX; / stays
 the separator).
+
+Roots: when the client declares the roots capability in initialize,
+the server asks for the workspace roots (roots/list) and resources/list
+only advertises files under those roots; a client that never answers
+leaves resources/list unscoped. Tools and resources/read are not
+restricted by roots — roots are advisory boundaries, not access control.
 
 Protocol: prompts/list offers guided workflows (edit-with-anchors,
 multi-file-edit, find-and-patch). Cancel a long request with
@@ -1447,9 +1458,21 @@ fn parse_resource_uri(uri: &str) -> Result<String, JsonRpcError> {
 /// via `resources/read` with a directly-constructed URI, or via the
 /// `read` tool. An empty cache lists no resources, which is honest,
 /// not an error.
-fn resource_list() -> Value {
+///
+/// When the client declared the roots capability and the server has
+/// learned the roots (issue #133), only files under a known root are
+/// advertised; a known-empty root list advertises nothing. When roots
+/// are unknown — no capability, a failed or timed-out fetch, or HTTP —
+/// the listing is unscoped, exactly as before this feature.
+fn resource_list(session: &mut Session) -> Value {
+    ensure_roots(session);
+    let roots = session.roots_cached.as_ref();
     let resources: Vec<Value> = crate::cache::cached_paths()
         .iter()
+        .filter(|path| match roots {
+            None => true,
+            Some(roots) => roots.iter().any(|r| path_under_root(path, &r.path)),
+        })
         .map(|path| {
             let display = path.display().to_string();
             let name = path
@@ -1728,6 +1751,7 @@ pub fn cancelled_response(id: Option<Value>) -> JsonRpcResponse {
 
 /// One parsed line from a JSON-RPC stream: either a request to answer
 /// or a malformed line that deserves a -32700 parse error.
+#[derive(Debug)]
 pub(crate) enum Incoming {
     Request(JsonRpcRequest),
     ParseError(String),
@@ -1740,7 +1764,18 @@ pub(crate) enum Incoming {
 /// notifications are dropped here (they expect no response); a
 /// notification must never execute a mutation with no channel to report
 /// the outcome. Returns when the stream ends or the receiver goes away.
-pub(crate) fn read_requests<R: BufRead>(reader: &mut R, tx: mpsc::Sender<Incoming>) {
+///
+/// A line with no `method` but an `id` plus `result`/`error` is a
+/// response to a server-initiated request (currently only `roots/list`,
+/// issue #133): it is routed to the session through `roots` when one is
+/// attached, never answered as a request and never a parse error. A
+/// `notifications/roots/list_changed` notification only sets the stale
+/// flag in `roots` — the next `resources/list` re-asks for the list.
+pub(crate) fn read_requests<R: BufRead>(
+    reader: &mut R,
+    tx: mpsc::Sender<Incoming>,
+    roots: Option<RootsReader>,
+) {
     let mut line = String::new();
     loop {
         line.clear();
@@ -1753,7 +1788,59 @@ pub(crate) fn read_requests<R: BufRead>(reader: &mut R, tx: mpsc::Sender<Incomin
         if trimmed.is_empty() {
             continue;
         }
-        let request: JsonRpcRequest = match serde_json::from_str(trimmed) {
+        let value: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                if tx
+                    .send(Incoming::ParseError(format!("parse error: {e}")))
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+        let Some(obj) = value.as_object() else {
+            // Not an object: the request parser reports the shape error,
+            // exactly as before.
+            if tx
+                .send(Incoming::ParseError(
+                    "parse error: JSON-RPC request must be an object".to_string(),
+                ))
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        };
+        if obj.get("method").and_then(Value::as_str).is_none() {
+            // No method: a response to a server-initiated request, or a
+            // malformed line. Responses carry `id` plus `result`/`error`.
+            let is_response = obj.contains_key("id")
+                && (obj.contains_key("result") || obj.contains_key("error"));
+            if is_response {
+                if let Some(roots) = &roots {
+                    let _ = roots.response_tx.send(ClientResponse {
+                        id: obj.get("id").cloned().unwrap_or(Value::Null),
+                        result: obj.get("result").cloned(),
+                        error: obj
+                            .get("error")
+                            .and_then(|e| serde_json::from_value(e.clone()).ok()),
+                    });
+                }
+                continue;
+            }
+            if tx
+                .send(Incoming::ParseError(
+                    "parse error: missing 'method' member".to_string(),
+                ))
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+        let request: JsonRpcRequest = match serde_json::from_value(value) {
             Ok(req) => req,
             Err(e) => {
                 if tx
@@ -1766,7 +1853,14 @@ pub(crate) fn read_requests<R: BufRead>(reader: &mut R, tx: mpsc::Sender<Incomin
             }
         };
         if request.id.is_none() {
-            // Notification: only cancellation is actionable.
+            // Notification: cancellation is actionable, and so is
+            // roots/list_changed (it only marks the cached roots stale).
+            if request.method == "notifications/roots/list_changed" {
+                if let Some(roots) = &roots {
+                    roots.stale.store(true, Ordering::SeqCst);
+                }
+                continue;
+            }
             handle_notification(&request);
             continue;
         }
@@ -1809,11 +1903,228 @@ pub(crate) fn response_line(response: &JsonRpcResponse) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// MCP roots (issue #133)
+// ---------------------------------------------------------------------------
+//
+// Roots are a *client* capability (MCP 2024-11-05, client/roots): the
+// client declares `roots` in its `initialize` capabilities, the server
+// learns the list by sending a `roots/list` request, and the client
+// notifies `notifications/roots/list_changed` (no payload) when the list
+// changes. Roots are advisory boundaries, not access control — the
+// server uses them only to scope `resources/list`; tools and
+// `resources/read` are never restricted by roots.
+//
+// The server never advertises a roots capability in `initialize`: roots
+// is not a server capability in this protocol version.
+//
+// A `roots/list` round-trip is server-initiated, so it needs a request
+// channel the transport did not have before this feature: the reader
+// thread routes client responses (a JSON object with `id` plus
+// `result`/`error` and no `method`) to the session that asked, and the
+// executor waits for the matching response with a bounded timeout. A
+// client that declared roots support but never answers cannot stall the
+// session: the fetch fails, `resources/list` answers unscoped, and a
+// later `list_changed` notification re-enables a retry. There is no
+// channel over HTTP (one request/response, fresh session per request),
+// so roots are never fetched there.
+
+/// One workspace root the client declared: a `file://` URI resolved to
+/// a filesystem path (canonicalized when possible; the raw path
+/// otherwise), plus the client's optional display name.
+#[derive(Clone, Debug)]
+pub(crate) struct Root {
+    pub path: PathBuf,
+    pub name: Option<String>,
+}
+
+/// A response from the client to a server-initiated request (currently
+/// only `roots/list`). Carried from the reader thread to the session
+/// that asked; never answered as a request.
+#[derive(Clone, Debug)]
+pub(crate) struct ClientResponse {
+    pub id: Value,
+    pub result: Option<Value>,
+    pub error: Option<JsonRpcError>,
+}
+
+/// What the reader thread needs to route server-initiated protocol
+/// traffic: client responses to our `roots/list` requests, and the
+/// staleness flag set on `notifications/roots/list_changed`.
+pub(crate) struct RootsReader {
+    pub response_tx: mpsc::Sender<ClientResponse>,
+    pub stale: Arc<AtomicBool>,
+}
+
+/// Transport handles for the server-initiated `roots/list` round-trip.
+/// Owned by one session; absent (via `Session::new`) on transports
+/// without a channel (HTTP).
+struct RootsChannel {
+    /// Writer sender: the `roots/list` request goes out on this channel.
+    out_tx: mpsc::Sender<String>,
+    /// Client responses arrive here, fed by the reader thread.
+    responses: mpsc::Receiver<ClientResponse>,
+    /// Set by the reader thread on `notifications/roots/list_changed`.
+    stale: Arc<AtomicBool>,
+    /// Server-chosen request ids (`hashline-roots-<n>`).
+    next_id: AtomicU64,
+}
+
+/// How long a `roots/list` round-trip may take before the server gives
+/// up and answers `resources/list` unscoped. A well-behaved local
+/// client answers immediately; the bound only stops a client that
+/// declared roots support but never answers from stalling the session.
+const ROOTS_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum roots kept from one `roots/list` answer (same bound as the
+/// 64-entry file cache; a client offering more is almost certainly a bug).
+const MAX_ROOTS: usize = 64;
+
+/// Resolve a root `file://` URI to a filesystem path, or `None` when
+/// the URI is not a `file://` URI or its path is malformed.
+/// `file://localhost/` is accepted (same as `file:///`); on Windows a
+/// `file:///C:/...` URI loses its leading slash. The path is
+/// canonicalized when possible so it compares equal to the cache's
+/// canonical keys; when the target does not exist (yet) the raw path is
+/// kept — it simply matches nothing.
+fn root_path_from_uri(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let decoded = decode_resource_path(rest).ok()?;
+    if decoded.is_empty() || decoded.contains('\0') {
+        return None;
+    }
+    let mut path = decoded;
+    // Windows drive URI: file:///C:/x -> C:/x (a leading slash before a
+    // drive letter is not a drive path on Windows).
+    if path.len() >= 3
+        && path.as_bytes()[0] == b'/'
+        && path.as_bytes()[1].is_ascii_alphabetic()
+        && path.as_bytes()[2] == b':'
+    {
+        path.remove(0);
+    }
+    let pb = PathBuf::from(&path);
+    Some(std::fs::canonicalize(&pb).unwrap_or(pb))
+}
+
+/// Parse a `roots/list` result into roots. Only `file://` URIs are kept
+/// (the spec MUSTs them); anything else is dropped, never an error — a
+/// client sending a bad root is a client bug, and dropping it keeps the
+/// session working. `None` when the result is not a `{roots: [...]}` object
+/// at all: a protocol violation, so the fetch fails and `resources/list`
+/// answers unscoped.
+fn parse_roots_result(result: &Value) -> Option<Vec<Root>> {
+    let roots = result.get("roots")?.as_array()?;
+    let mut out = Vec::new();
+    for entry in roots {
+        if out.len() >= MAX_ROOTS {
+            break;
+        }
+        let Some(uri) = entry.get("uri").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(path) = root_path_from_uri(uri) else {
+            continue;
+        };
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        out.push(Root { path, name });
+    }
+    Some(out)
+}
+
+/// True when `path` is under `root` (component-wise: `/a/bc` is not
+/// under `/a/b`).
+fn path_under_root(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
+/// Fetch the client's roots with a server-initiated `roots/list`
+/// request, or `None` when the client doesn't support roots, the
+/// round-trip failed or timed out, or the client answered with an error
+/// or a malformed result. Never fails the caller: `resources/list`
+/// answers unscoped instead.
+fn fetch_roots(session: &mut Session, timeout: Duration) -> Option<Vec<Root>> {
+    let channel = session.roots_channel.as_mut()?;
+    let id_num = channel.next_id.fetch_add(1, Ordering::SeqCst);
+    let id = Value::String(format!("hashline-roots-{id_num}"));
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "roots/list",
+    });
+    let line = serde_json::to_string(&request).unwrap_or_default() + "\n";
+    if channel.out_tx.send(line).is_err() {
+        return None; // Writer gone: the transport is shutting down.
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match channel.responses.recv_timeout(remaining) {
+            Ok(resp) => {
+                if resp.id != id {
+                    // Stale answer to an earlier timed-out fetch.
+                    continue;
+                }
+                return resp.result.as_ref().and_then(parse_roots_result);
+            }
+            Err(_) => return None, // Timeout, or the reader thread ended.
+        }
+    }
+}
+
+/// Make sure the session's cached roots are fresh: fetch them with a
+/// server-initiated `roots/list` when the client declared roots support
+/// and nothing is cached (or the list changed). Never fails the caller.
+fn ensure_roots(session: &mut Session) {
+    ensure_roots_with_timeout(session, ROOTS_LIST_TIMEOUT);
+}
+
+fn ensure_roots_with_timeout(session: &mut Session, timeout: Duration) {
+    if !session.roots_supported || session.roots_channel.is_none() {
+        return;
+    }
+    // Consume a list_changed notification, if one arrived: the cache is
+    // stale and a previous failure no longer blocks a retry.
+    let stale = session
+        .roots_channel
+        .as_ref()
+        .map(|c| c.stale.swap(false, Ordering::SeqCst))
+        .unwrap_or(false);
+    if stale {
+        session.roots_cached = None;
+        session.roots_fetch_failed = false;
+    }
+    if session.roots_cached.is_some() || session.roots_fetch_failed {
+        return;
+    }
+    match fetch_roots(session, timeout) {
+        Some(roots) => session.roots_cached = Some(roots),
+        None => session.roots_fetch_failed = true,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Session
 // ---------------------------------------------------------------------------
 
 pub struct Session {
     _server_info: Option<Value>,
+    /// The client declared the roots capability in `initialize`.
+    roots_supported: bool,
+    /// Roots from the last `roots/list` round-trip (`None` = unknown).
+    roots_cached: Option<Vec<Root>>,
+    /// A `roots/list` round-trip already failed (or timed out); don't
+    /// retry until a list_changed notification arrives.
+    roots_fetch_failed: bool,
+    /// Channel for the server-initiated `roots/list` round-trip; `None`
+    /// on transports without one (HTTP) and in tests.
+    roots_channel: Option<RootsChannel>,
 }
 
 impl Default for Session {
@@ -1824,7 +2135,30 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Self {
-        Session { _server_info: None }
+        Session {
+            _server_info: None,
+            roots_supported: false,
+            roots_cached: None,
+            roots_fetch_failed: false,
+            roots_channel: None,
+        }
+    }
+
+    /// Attach the transport channel for the server-initiated `roots/list`
+    /// round-trip (stdio and Unix socket transports; not HTTP). The
+    /// reader thread gets the matching `RootsReader` separately.
+    pub fn attach_roots(
+        &mut self,
+        out_tx: mpsc::Sender<String>,
+        responses: mpsc::Receiver<ClientResponse>,
+        stale: Arc<AtomicBool>,
+    ) {
+        self.roots_channel = Some(RootsChannel {
+            out_tx,
+            responses,
+            stale,
+            next_id: AtomicU64::new(1),
+        });
     }
 }
 
@@ -1845,6 +2179,20 @@ pub fn handle_request(request: &JsonRpcRequest, session: &mut Session) -> JsonRp
     }
     let result: Result<Value, JsonRpcError> = match request.method.as_str() {
         "initialize" => {
+            // Roots is a client capability (issue #133): record whether
+            // this client offers it, so the first `resources/list` can
+            // ask for the list. A re-initialize clears the cached roots
+            // (a new capability set takes effect). The server advertises
+            // no roots capability itself — roots is not a server
+            // capability in this protocol version.
+            let roots_cap = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("capabilities"))
+                .and_then(|c| c.get("roots"));
+            session.roots_supported = roots_cap.map_or(false, Value::is_object);
+            session.roots_cached = None;
+            session.roots_fetch_failed = false;
             let info = serde_json::json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
@@ -1890,7 +2238,15 @@ pub fn handle_request(request: &JsonRpcRequest, session: &mut Session) -> JsonRp
             handle_notification(request);
             Ok(serde_json::json!({}))
         }
-        "resources/list" => Ok(resource_list()),
+        "notifications/roots/list_changed" => {
+            // Same as the notification path, but sent as a request: mark
+            // the cached roots stale (the next `resources/list` re-asks)
+            // and answer with an empty result.
+            session.roots_cached = None;
+            session.roots_fetch_failed = false;
+            Ok(serde_json::json!({}))
+        }
+        "resources/list" => Ok(resource_list(session)),
         "resources/read" => {
             let uri = request
                 .params
@@ -2020,9 +2376,19 @@ pub fn dispatch_tool(
 pub fn run(_cmd: McpCmd) -> Result<(), HashlineError> {
     let (out_tx, writer) = spawn_writer(io::stdout());
     let (req_tx, req_rx) = mpsc::channel::<Incoming>();
-    let mut reader = io::BufReader::new(io::stdin());
-    std::thread::spawn(move || read_requests(&mut reader, req_tx));
+    // Channel for the server-initiated `roots/list` round-trip (issue
+    // #133): the reader thread routes client responses to the session,
+    // and the session's fetch waits on them with a bounded timeout.
+    let (resp_tx, resp_rx) = mpsc::channel::<ClientResponse>();
+    let roots_stale = Arc::new(AtomicBool::new(false));
     let mut session = Session::new();
+    session.attach_roots(out_tx.clone(), resp_rx, Arc::clone(&roots_stale));
+    let mut reader = io::BufReader::new(io::stdin());
+    let roots_reader = RootsReader {
+        response_tx: resp_tx,
+        stale: roots_stale,
+    };
+    std::thread::spawn(move || read_requests(&mut reader, req_tx, Some(roots_reader)));
 
     for incoming in req_rx {
         match incoming {
@@ -2833,6 +3199,265 @@ mod tests {
             Some(-32602),
             "{resp:?}"
         );
+    }
+
+    // ---- MCP roots (issue #133) ---------------------------------------
+
+    fn initialize_request(caps: Value) -> JsonRpcRequest {
+        JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "initialize".into(),
+            params: Some(json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": caps,
+                "clientInfo": { "name": "test", "version": "0" }
+            })),
+            id: Some(json!(1)),
+        }
+    }
+
+    #[test]
+    fn initialize_records_client_roots_capability() {
+        let mut session = Session::new();
+        let resp = handle_request(
+            &initialize_request(json!({ "roots": { "listChanged": true } })),
+            &mut session,
+        );
+        assert!(resp.error.is_none(), "{resp:?}");
+        assert!(session.roots_supported);
+        // `roots: {}` (no listChanged) still counts as support.
+        let resp = handle_request(
+            &initialize_request(json!({ "roots": {} })),
+            &mut session,
+        );
+        assert!(resp.error.is_none(), "{resp:?}");
+        assert!(session.roots_supported);
+        // No roots capability at all: roots stay unknown.
+        let resp = handle_request(&initialize_request(json!({})), &mut session);
+        assert!(resp.error.is_none(), "{resp:?}");
+        assert!(!session.roots_supported);
+        // A re-initialize clears the cached roots.
+        session.roots_supported = true;
+        session.roots_cached = Some(Vec::new());
+        let resp = handle_request(&initialize_request(json!({})), &mut session);
+        assert!(resp.error.is_none(), "{resp:?}");
+        assert!(session.roots_cached.is_none());
+        assert!(!session.roots_supported);
+    }
+
+    #[test]
+    fn roots_result_parses_file_uris_only() {
+        let result = json!({
+            "roots": [
+                { "uri": "file:///tmp/ws", "name": "ws" },
+                { "uri": "https://example.com/ws" },
+                { "uri": "relative/path" },
+                { "name": "no uri" },
+                { "uri": "file:///tmp/ws%20two" },
+                { "uri": "file:///tmp/%zz" },
+            ]
+        });
+        let roots = parse_roots_result(&result).unwrap();
+        assert_eq!(roots.len(), 2, "{roots:?}");
+        assert_eq!(roots[0].name.as_deref(), Some("ws"));
+        assert!(roots[0].path.ends_with("ws"), "{roots:?}");
+        assert!(roots[1].path.ends_with("ws two"), "{roots:?}");
+        assert!(parse_roots_result(&json!({})).is_none());
+        assert!(parse_roots_result(&json!({ "roots": "nope" })).is_none());
+        assert_eq!(
+            parse_roots_result(&json!({ "roots": [] })).unwrap().len(),
+            0
+        );
+    }
+
+    #[test]
+    fn root_path_from_uri_handles_windows_drives() {
+        // The drive form parses on any platform (the leading slash is
+        // stripped); canonicalization only resolves existing paths.
+        let p = root_path_from_uri("file:///C:/work/x").unwrap();
+        assert_eq!(p, PathBuf::from("C:/work/x"));
+        assert!(root_path_from_uri("file://localhost/tmp/ws").is_some());
+        assert!(root_path_from_uri("file:///tmp/ws").is_some());
+        assert!(root_path_from_uri("https://example.com/x").is_none());
+        assert!(root_path_from_uri("/tmp/ws").is_none());
+        assert!(root_path_from_uri("file://").is_none());
+        assert!(root_path_from_uri("file:///tmp/%zz").is_none());
+    }
+
+    fn listed_uris(resp: JsonRpcResponse) -> Vec<String> {
+        assert!(resp.error.is_none(), "{resp:?}");
+        resp.result.unwrap()["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["uri"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn roots_scope_filters_resource_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let out = dir.path().join("out");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(&out).unwrap();
+        let inside = ws.join("a.txt");
+        let outside = out.join("b.txt");
+        std::fs::write(&inside, "alpha\n").unwrap();
+        std::fs::write(&outside, "beta\n").unwrap();
+        let inside_c = std::fs::canonicalize(&inside).unwrap();
+        let outside_c = std::fs::canonicalize(&outside).unwrap();
+        let ws_c = std::fs::canonicalize(&ws).unwrap();
+        // Populate the process-global cache via reads, like a real session.
+        let _ = handle_read(inside_c.to_str().unwrap(), false);
+        let _ = handle_read(outside_c.to_str().unwrap(), false);
+        let req = resources_request("resources/list", json!({}));
+        // Roots unknown: both files advertised (existing behavior).
+        let mut session = Session::new();
+        let uris = listed_uris(handle_request(&req, &mut session));
+        assert!(uris.contains(&resource_uri_for(&inside_c)), "{uris:?}");
+        assert!(uris.contains(&resource_uri_for(&outside_c)), "{uris:?}");
+        // Roots known: only the file under the root.
+        session.roots_supported = true;
+        session.roots_cached = Some(vec![Root {
+            path: ws_c,
+            name: None,
+        }]);
+        let uris = listed_uris(handle_request(&req, &mut session));
+        assert!(uris.contains(&resource_uri_for(&inside_c)), "{uris:?}");
+        assert!(!uris.contains(&resource_uri_for(&outside_c)), "{uris:?}");
+        // Roots known but empty: nothing is in scope.
+        session.roots_cached = Some(Vec::new());
+        let uris = listed_uris(handle_request(&req, &mut session));
+        assert!(!uris.contains(&resource_uri_for(&inside_c)), "{uris:?}");
+        assert!(!uris.contains(&resource_uri_for(&outside_c)), "{uris:?}");
+    }
+
+    #[test]
+    fn roots_list_changed_request_clears_cache() {
+        let mut session = Session::new();
+        session.roots_cached = Some(Vec::new());
+        session.roots_fetch_failed = true;
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "notifications/roots/list_changed".into(),
+            params: None,
+            id: Some(json!(9)),
+        };
+        let resp = handle_request(&req, &mut session);
+        assert!(resp.error.is_none(), "{resp:?}");
+        assert_eq!(resp.result, Some(json!({})));
+        assert!(session.roots_cached.is_none());
+        assert!(!session.roots_fetch_failed);
+    }
+
+    #[test]
+    fn read_requests_routes_client_responses_and_roots_changed() {
+        use std::io::Cursor;
+        let (resp_tx, resp_rx) = mpsc::channel::<ClientResponse>();
+        let stale = Arc::new(AtomicBool::new(false));
+        let (req_tx, req_rx) = mpsc::channel::<Incoming>();
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"hashline-roots-1\",\"result\":{\"roots\":[]}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n",
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        read_requests(
+            &mut reader,
+            req_tx,
+            Some(RootsReader {
+                response_tx: resp_tx,
+                stale: Arc::clone(&stale),
+            }),
+        );
+        // The roots/list response went to the roots channel, not the
+        // request channel, and is not a parse error.
+        let resp = resp_rx.try_recv().expect("response must be routed");
+        assert_eq!(resp.id, json!("hashline-roots-1"));
+        assert_eq!(resp.result, Some(json!({ "roots": [] })));
+        assert!(resp.error.is_none());
+        // The list_changed notification only set the stale flag.
+        assert!(stale.load(Ordering::SeqCst));
+        // The ping request arrived as a request.
+        match req_rx.try_recv().expect("ping must arrive") {
+            Incoming::Request(req) => assert_eq!(req.method, "ping"),
+            Incoming::ParseError(msg) => panic!("ping became a parse error: {msg}"),
+        }
+        assert!(req_rx.try_recv().is_err());
+        assert!(resp_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn roots_fetch_round_trip_with_fake_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let ws_c = std::fs::canonicalize(&ws).unwrap();
+        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let (resp_tx, resp_rx) = mpsc::channel::<ClientResponse>();
+        let stale = Arc::new(AtomicBool::new(false));
+        let mut session = Session::new();
+        session.attach_roots(out_tx, resp_rx, Arc::clone(&stale));
+        session.roots_supported = true;
+        // Fake client: answer the roots/list request with one root.
+        let ws_uri = file_uri(&ws_c);
+        let handle = std::thread::spawn(move || {
+            let line = out_rx.recv().expect("server must send roots/list");
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "roots/list");
+            let id = req["id"].clone();
+            resp_tx
+                .send(ClientResponse {
+                    id,
+                    result: Some(json!({ "roots": [{ "uri": ws_uri, "name": "ws" }] })),
+                    error: None,
+                })
+                .unwrap();
+        });
+        let roots =
+            fetch_roots(&mut session, Duration::from_secs(5)).expect("fetch must succeed");
+        handle.join().unwrap();
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert_eq!(roots[0].path, ws_c);
+        assert_eq!(roots[0].name.as_deref(), Some("ws"));
+    }
+
+    #[test]
+    fn roots_fetch_times_out_and_marks_failed() {
+        let (out_tx, _out_rx) = mpsc::channel::<String>();
+        let (_resp_tx, resp_rx) = mpsc::channel::<ClientResponse>();
+        let stale = Arc::new(AtomicBool::new(false));
+        let mut session = Session::new();
+        session.attach_roots(out_tx, resp_rx, Arc::clone(&stale));
+        session.roots_supported = true;
+        // No client thread answers: the fetch must give up quickly.
+        let start = Instant::now();
+        assert!(fetch_roots(&mut session, Duration::from_millis(100)).is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "fetch must time out, not hang"
+        );
+        // And ensure_roots records the failure (no retry until notified).
+        ensure_roots_with_timeout(&mut session, Duration::from_millis(100));
+        assert!(session.roots_fetch_failed);
+        assert!(session.roots_cached.is_none());
+        // A list_changed notification re-enables a retry.
+        session
+            .roots_channel
+            .as_ref()
+            .unwrap()
+            .stale
+            .store(true, Ordering::SeqCst);
+        ensure_roots_with_timeout(&mut session, Duration::from_millis(100));
+        assert!(session.roots_fetch_failed);
+    }
+
+    /// A canonical path as a `file://` URI, the way a real client sends
+    /// a root (`file:///tmp/ws`, `file:///C:/ws` on Windows).
+    fn file_uri(path: &Path) -> String {
+        let s = path.to_string_lossy().replace('\\', "/");
+        format!("file:///{}", s.trim_start_matches('/'))
     }
 
     #[test]
