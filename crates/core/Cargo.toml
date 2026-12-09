@@ -49,6 +49,9 @@ memchr = { workspace = true }
 memmap2 = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-python = { workspace = true }
+tree-sitter-rust = { workspace = true }
 
 # Cached initialization
 once_cell = "1.19"

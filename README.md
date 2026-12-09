@@ -269,6 +269,7 @@ EOF
 | `search` | Find lines by substring/regex, returns `N:hhhh` anchors | |
 | `verify` | Check anchors from an earlier read are still fresh | |
 | `stats` | Cheap file facts (lines, bytes, newline style, BOM) — no per-line hashing | |
+| `outline` | List top-level definitions with anchors (tree-sitter; Rust and Python only) | |
 | `snapshot` | Record the current content as a durable snapshot (survives the process) | |
 | `snapshots` | List retained snapshots, newest first | |
 | `snapshot-restore` | Restore a file to a snapshot; fails loud on drift (`--from <hash>` asserts the current tag, `--lock` serializes the write) | |
@@ -350,7 +351,7 @@ INS.POST 2:
 | **Not a sed replacement** | hashline does not support regex find-and-replace across text — use `sed` for that |
 | **Anchor-first design** | Line-number targeting works as fallback, but the tool is optimized for hash-based edits |
 | **Batch-oriented** | read → patch workflow, not interactive editing |
-| **No tree-sitter** | Block resolution is syntactic (brace depth, indent, `end`), not AST-based |
+| **Tree-sitter (outline only)** | `outline` uses tree-sitter for Rust/Python definitions; block resolution is still syntactic (brace depth, indent, `end`), not AST-based |
 
 
 | Error | Likely Cause | Fix |
@@ -370,4 +371,4 @@ INS.POST 2:
 
 **Is it fast?** Yes — measured on `hashline 0.9.23` (Windows, release build): startup ~8 ms, `read` of a 500k-line file ~170 ms, single-line `patch` ~400 ms, `patch --dry-run` on 500k lines ~355 ms with bounded memory (no diff blowup). Full numbers and reproduction steps: `bench-results/bench-2026-11-09.md` via `scripts/bench-features.sh`. These are pre-#134 baseline numbers (v0.9.23, Nov 2026) — the windowed-hashing, load, and streaming patch fast-paths landed since then change patch timings, and no fresh benchmark has been published yet. Anchor resolution itself is microseconds — file I/O dominates at scale, not hashing.
 
-**What about tree-sitter?** `hashline` does **not** use tree-sitter. Block resolution is purely syntactic (brace depth, indentation, `end` keyword). This keeps the binary small and startup instant.
+**What about tree-sitter?** `hashline outline` parses Rust and Python with tree-sitter to list definitions with anchors. Block resolution (`find-block`, `SWAP.BLK`) is still purely syntactic (brace depth, indentation, `end` keyword) — no AST is involved there.
