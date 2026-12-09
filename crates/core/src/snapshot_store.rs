@@ -210,11 +210,55 @@ fn merge_seen_lines(snapshot: &mut Snapshot, lines: Option<&[usize]>) {
 }
 
 /// Current timestamp as milliseconds since the Unix epoch.
+///
+/// Strictly increasing within this process: when the wall clock has not
+/// advanced since the last call — routine for several tiny records in a
+/// row, which land inside one millisecond — the returned value is one
+/// past the previous one instead of repeating it. Without this, rapid
+/// records share one `recorded_at` and every ordering that sorts by it
+/// (trim victim, newest-first listings) falls back to the unspecified
+/// `read_dir` order, so the trim could evict a newer version instead of
+/// the oldest: that is how `test_file_store_trims_old_versions` flaked
+/// on CI. The value is only used for ordering (and displayed raw by the
+/// snapshot commands), so running a few milliseconds ahead of the wall
+/// clock inside a burst is invisible.
 fn now() -> u64 {
-    SystemTime::now()
+    static LAST: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+    let wall = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64
+        .as_millis() as u64;
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let next = wall.max(last.saturating_add(1));
+    *last = next;
+    next
+}
+
+/// Order snapshots newest-first with a deterministic tie-break.
+/// `recorded_at` is ms-resolution and two processes sharing one store
+/// directory can still record in the same millisecond (each process has
+/// its own monotonic clock), so a bare timestamp sort leaves ties to
+/// `read_dir` order — unspecified — and the trim could evict the wrong
+/// version. The (path, hash) tie-break is arbitrary but total, so the
+/// victim is the same on every run and every filesystem.
+fn sort_newest_first(versions: &mut [Snapshot]) {
+    versions.sort_by(|a, b| {
+        b.recorded_at
+            .cmp(&a.recorded_at)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.hash.cmp(&b.hash))
+    });
+}
+
+/// Order snapshots oldest-first with the same deterministic tie-break
+/// as [`sort_newest_first`].
+fn sort_oldest_first(versions: &mut [Snapshot]) {
+    versions.sort_by(|a, b| {
+        a.recorded_at
+            .cmp(&b.recorded_at)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.hash.cmp(&b.hash))
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -589,7 +633,7 @@ impl FileSnapshotStore {
     /// All snapshots in the store, newest first. Corrupt files are skipped.
     pub fn list_all(&self) -> Vec<Snapshot> {
         let mut out = self.scan_dir("");
-        out.sort_by_key(|a| std::cmp::Reverse(a.recorded_at));
+        sort_newest_first(&mut out);
         out
     }
 
@@ -650,7 +694,7 @@ impl FileSnapshotStore {
         );
         // 1. Per-path version cap: keep the newest versions.
         let mut versions = self.scan_dir(&keep_digest);
-        versions.sort_by_key(|a| std::cmp::Reverse(a.recorded_at));
+        sort_newest_first(&mut versions);
         for stale in versions.iter().skip(self.max_versions_per_path) {
             self.delete_snapshot(&stale.path, &stale.hash);
         }
@@ -668,7 +712,7 @@ impl FileSnapshotStore {
                 break;
             }
             let mut paths: Vec<(String, u64)> = newest_by_path.into_iter().collect();
-            paths.sort_by_key(|a| a.1);
+            paths.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
             let Some((oldest_path, _)) = paths.into_iter().find(|(p, _)| *p != keep_key) else {
                 break;
             };
@@ -685,7 +729,7 @@ impl FileSnapshotStore {
         // the cap, never evicting the only version of the just-recorded path.
         while self.dir_bytes() > self.max_total_bytes {
             let mut remaining = self.list_all();
-            remaining.sort_by_key(|a| a.recorded_at);
+            sort_oldest_first(&mut remaining);
             let Some(oldest) = remaining.first().cloned() else {
                 break;
             };
@@ -744,7 +788,7 @@ impl SnapshotStore for FileSnapshotStore {
         let mut versions = self.scan_dir(&digest);
         // The digest is over the canonical key, so every file with this
         // prefix belongs to this path; sort newest first.
-        versions.sort_by_key(|a| std::cmp::Reverse(a.recorded_at));
+        sort_newest_first(&mut versions);
         versions
     }
 
@@ -1281,6 +1325,57 @@ mod tests {
         assert_eq!(store.versions("/tmp/t.txt").len(), 2);
     }
 
+    #[test]
+    fn test_file_store_trims_old_versions_rapid_records() {
+        // Regression test for the CI flake in
+        // `test_file_store_trims_old_versions`: records made inside one
+        // millisecond used to share a `recorded_at`, leaving the trim
+        // victim to unspecified `read_dir` order — the survivor set was
+        // arbitrary. Fifty rapid records must keep exactly the four
+        // newest, in newest-first order.
+        let (_dir, mut store) = file_store_with_options(30, 4, 1024 * 1024);
+        for i in 0..50 {
+            store.record("/tmp/rapid.txt", &format!("v{i}"), None);
+        }
+        let versions = store.versions("/tmp/rapid.txt");
+        assert_eq!(versions.len(), 4);
+        assert_eq!(versions[0].text, "v49");
+        assert_eq!(versions[1].text, "v48");
+        assert_eq!(versions[2].text, "v47");
+        assert_eq!(versions[3].text, "v46");
+    }
+
+    #[test]
+    fn test_file_store_trim_tie_break_is_deterministic() {
+        // Two processes sharing one store directory can still record in
+        // the same millisecond (each has its own monotonic clock), so
+        // the trim must not depend on `read_dir` order even when
+        // timestamps tie. Force the tie by rewriting both files with
+        // the same `recorded_at`, then trigger a trim with a third
+        // record: the victim must be the same on every run and every
+        // filesystem.
+        let (dir, mut store) = file_store_with_options(30, 2, 1024 * 1024);
+        let h1 = store.record("/tmp/tie.txt", "aaa", None);
+        let h2 = store.record("/tmp/tie.txt", "bbb", None);
+        for hash in [h1.as_str(), h2.as_str()] {
+            let path = dir
+                .path()
+                .join(FileSnapshotStore::file_name("/tmp/tie.txt", hash));
+            let bytes = std::fs::read(&path).unwrap();
+            let mut file: SnapshotFile = serde_json::from_slice(&bytes).unwrap();
+            file.snapshot.recorded_at = 1_700_000_000_000;
+            std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        }
+        store.record("/tmp/tie.txt", "ccc", None);
+        let versions = store.versions("/tmp/tie.txt");
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].text, "ccc");
+        // Newest-first, ties broken by ascending hash: the smaller hash
+        // is kept, the larger one is trimmed.
+        let kept = if h1 < h2 { "aaa" } else { "bbb" };
+        assert_eq!(versions[1].text, kept);
+    }
+
     fn file_store_with_options(
         max_paths: usize,
         max_versions: usize,
@@ -1350,17 +1445,15 @@ mod tests {
     fn test_file_store_list_all_sorted_newest_first() {
         let (_dir, mut store) = file_store();
         store.record("/tmp/old.txt", "old", None);
-        // Ensure a distinct timestamp for the second record.
-        std::thread::sleep(std::time::Duration::from_millis(2));
         store.record("/tmp/new.txt", "new", None);
 
         let all = store.list_all();
         assert_eq!(all.len(), 2);
-        // Newest first (timestamps are ms-resolution; equal timestamps
-        // keep either order, so only assert the ordering invariant).
-        assert!(all[0].recorded_at >= all[1].recorded_at);
-        let paths: Vec<&str> = all.iter().map(|s| s.path.as_str()).collect();
-        assert!(paths.contains(&"/tmp/old.txt") && paths.contains(&"/tmp/new.txt"));
+        // `recorded_at` is strictly increasing within the process, so
+        // the order is exact even for records made inside one
+        // millisecond — no sleep needed to separate the timestamps.
+        assert_eq!(all[0].path, "/tmp/new.txt");
+        assert_eq!(all[1].path, "/tmp/old.txt");
     }
 
     #[test]
