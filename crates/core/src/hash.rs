@@ -63,6 +63,18 @@ impl AnchorHash {
     }
 }
 
+/// Parse a bare short hash (`hh` for v1, `hhhh` for v2) into an
+/// [`AnchorHash`]. 1, 3, or 5+ hex digits are rejected — the structured
+/// JSON patch format is strict where the text DSL tokenizer still accepts
+/// a 1-digit v1 shorthand for legacy input.
+pub fn parse_short_hash(s: &str) -> Option<AnchorHash> {
+    match s.len() {
+        2 => u8::from_str_radix(s, 16).ok().map(AnchorHash::v1),
+        4 => u16::from_str_radix(s, 16).ok().map(AnchorHash::v2),
+        _ => None,
+    }
+}
+
 pub fn full_hash(line: &str) -> u32 {
     // Strip trailing whitespace (including CR) before hashing.
     //
