@@ -1099,6 +1099,7 @@ mod tests {
             safe: true,
             emit_anchors: false,
             strict: false,
+            input_format: crate::cli::InputFormat::Text,
         });
         assert!(daemon_route(&patch_safe).is_none());
 
@@ -1171,6 +1172,7 @@ mod tests {
             safe: false,
             emit_anchors: true,
             strict: false,
+            input_format: crate::cli::InputFormat::Text,
         });
         let (name, args) = daemon_route(&patch).unwrap();
         assert_eq!(name, "patch");
