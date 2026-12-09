@@ -33,55 +33,7 @@ pub fn run<W: Write, E: Write>(
         });
     }
     let fc = FileContent::load(&cmd.file)?;
-    let lines = fc.lines();
-    let total = if fc.trailing_newline && !lines.is_empty() {
-        lines.len() - 1
-    } else {
-        lines.len()
-    };
-
-    struct Row {
-        line: usize,
-        hash: String,
-        status: &'static str,
-        actual: Option<String>,
-    }
-    let mut rows: Vec<Row> = Vec::with_capacity(cmd.anchors.len());
-    for raw in &cmd.anchors {
-        let Some((zero_based, _short)) = try_parse_line_anchor(raw) else {
-            return Err(HashlineError::InvalidAnchor {
-                anchor: raw.clone(),
-            });
-        };
-        let line = zero_based + 1;
-        let hash = _short.render();
-        if line > total {
-            rows.push(Row {
-                line,
-                hash,
-                status: "MISSING",
-                actual: None,
-            });
-            continue;
-        }
-        let content = lines[line - 1];
-        let actual = short_hash_value16_indexed(content, line);
-        if _short.matches(actual) {
-            rows.push(Row {
-                line,
-                hash,
-                status: "OK",
-                actual: None,
-            });
-        } else {
-            rows.push(Row {
-                line,
-                hash,
-                status: "STALE",
-                actual: Some(_short.render_actual(actual)),
-            });
-        }
-    }
+    let rows = verify_anchors(&fc, &cmd.anchors)?;
 
     let ok = rows.iter().filter(|r| r.status == "OK").count();
     let stale = rows.iter().filter(|r| r.status == "STALE").count();
@@ -161,6 +113,70 @@ pub fn run<W: Write, E: Write>(
         });
     }
     Ok(())
+}
+
+/// One anchor-freshness row: the line number and hash as written, the
+/// status (`OK` / `STALE` / `MISSING`), and the actual hash when stale.
+#[derive(Clone, Debug)]
+pub(crate) struct VerifyRow {
+    pub line: usize,
+    pub hash: String,
+    pub status: &'static str,
+    pub actual: Option<String>,
+}
+
+/// Pure verify core shared by the CLI and the MCP `verify` tool: check
+/// each anchor against the current content, hashing only the listed
+/// lines. A bare `N` anchor is rejected as `InvalidAnchor` — it cannot
+/// detect staleness by position alone.
+pub(crate) fn verify_anchors(
+    fc: &FileContent,
+    anchors: &[String],
+) -> Result<Vec<VerifyRow>, HashlineError> {
+    let lines = fc.lines();
+    let total = if fc.trailing_newline && !lines.is_empty() {
+        lines.len() - 1
+    } else {
+        lines.len()
+    };
+
+    let mut rows: Vec<VerifyRow> = Vec::with_capacity(anchors.len());
+    for raw in anchors {
+        let Some((zero_based, _short)) = try_parse_line_anchor(raw) else {
+            return Err(HashlineError::InvalidAnchor {
+                anchor: raw.clone(),
+            });
+        };
+        let line = zero_based + 1;
+        let hash = _short.render();
+        if line > total {
+            rows.push(VerifyRow {
+                line,
+                hash,
+                status: "MISSING",
+                actual: None,
+            });
+            continue;
+        }
+        let content = lines[line - 1];
+        let actual = short_hash_value16_indexed(content, line);
+        if _short.matches(actual) {
+            rows.push(VerifyRow {
+                line,
+                hash,
+                status: "OK",
+                actual: None,
+            });
+        } else {
+            rows.push(VerifyRow {
+                line,
+                hash,
+                status: "STALE",
+                actual: Some(_short.render_actual(actual)),
+            });
+        }
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
