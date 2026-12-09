@@ -38,9 +38,7 @@ use crate::cli::PatchCmd;
 use crate::context::{CommandContext, OutputMode};
 use crate::document::FileContent;
 use crate::error::HashlineError;
-use crate::hash::{
-    AnchorHash, format_short_hash, short_hash_value_indexed, short_hash_value16_indexed,
-};
+use crate::hash::{AnchorHash, format_short_hash16, short_hash_value16_indexed};
 use crate::types::{Anchor, ChangeSet, ChangedLine, Cursor, Edit, InsertMode};
 
 /// Only stream patches on files at least this large: below it the
@@ -481,7 +479,7 @@ fn verify_streamed_hash(path: &Path, expected: u64) -> Result<(), HashlineError>
 fn changed_line(line: usize, content: &str) -> ChangedLine {
     ChangedLine {
         line,
-        hash: format_short_hash(short_hash_value_indexed(content, line)),
+        hash: format_short_hash16(short_hash_value16_indexed(content, line)),
         content: content.to_string(),
     }
 }
