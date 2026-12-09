@@ -811,6 +811,97 @@ case_stream_emit_anchors() {
     assert_contains "stream emit-anchors shows replaced line" "$OUT" "100:"
     assert_contains "stream emit-anchors shows new content" "$OUT" "replaced 100"
 }
+case_stream_cut_put_move_down() {
+    mk_big big.txt
+    OUT=$("$HASHLINE" patch "$WORK/big.txt" "CUT 100..102 @m
+PUT @m <110" 2>&1)
+    assert_exit "stream CUT/PUT move down exits 0" 0 $?
+    assert_contains "stream CUT/PUT move down OK" "$OUT" "OK"
+    assert_eq "stream CUT/PUT move down line count" "150" "$(wc -l < "$WORK/big.txt" | tr -d ' ')"
+    assert_eq "stream CUT/PUT move down line 100" "line 103" "$(sed -n '100p' "$WORK/big.txt")"
+    assert_eq "stream CUT/PUT move down line 107" "line 100" "$(sed -n '107p' "$WORK/big.txt")"
+    assert_eq "stream CUT/PUT move down line 110" "line 110" "$(sed -n '110p' "$WORK/big.txt")"
+}
+
+case_stream_cut_put_move_up() {
+    mk_big big.txt
+    OUT=$("$HASHLINE" patch "$WORK/big.txt" "CUT 100..102 @m
+PUT @m <50" 2>&1)
+    assert_exit "stream CUT/PUT move up exits 0" 0 $?
+    assert_eq "stream CUT/PUT move up line count" "150" "$(wc -l < "$WORK/big.txt" | tr -d ' ')"
+    assert_eq "stream CUT/PUT move up line 50" "line 100" "$(sed -n '50p' "$WORK/big.txt")"
+    assert_eq "stream CUT/PUT move up line 53" "line 50" "$(sed -n '53p' "$WORK/big.txt")"
+    assert_eq "stream CUT/PUT move up line 103" "line 103" "$(sed -n '103p' "$WORK/big.txt")"
+}
+
+case_stream_cut_put_to_head() {
+    mk_big big.txt
+    OUT=$("$HASHLINE" patch "$WORK/big.txt" "CUT 100..102 @m
+PUT @m" 2>&1)
+    assert_exit "stream CUT/PUT to head exits 0" 0 $?
+    assert_eq "stream CUT/PUT to head line 1" "line 100" "$(sed -n '1p' "$WORK/big.txt")"
+    assert_eq "stream CUT/PUT to head line 4" "line 1" "$(sed -n '4p' "$WORK/big.txt")"
+}
+
+case_stream_cut_without_put() {
+    mk_big big.txt
+    OUT=$("$HASHLINE" patch "$WORK/big.txt" "CUT 100..102" 2>&1)
+    assert_exit "stream CUT without PUT exits 0" 0 $?
+    assert_eq "stream CUT without PUT line count" "147" "$(wc -l < "$WORK/big.txt" | tr -d ' ')"
+    assert_eq "stream CUT without PUT line 100" "line 103" "$(sed -n '100p' "$WORK/big.txt")"
+}
+
+case_stream_cut_put_crlf() {
+    mk_big big.txt
+    awk '{ printf "%s\r\n", $0 }' "$WORK/big.txt" > "$WORK/crlf.txt"
+    OUT=$("$HASHLINE" patch "$WORK/crlf.txt" "CUT 100..102 @m
+PUT @m <110" 2>&1)
+    assert_exit "stream CUT/PUT CRLF exits 0" 0 $?
+    assert_eq "stream CUT/PUT CRLF lines kept" "150" "$(grep -c $'\r' "$WORK/crlf.txt")"
+    assert_eq "stream CUT/PUT CRLF line 100" "line 103" "$(sed -n '100p' "$WORK/crlf.txt" | tr -d '\r')"
+    assert_eq "stream CUT/PUT CRLF line 107" "line 100" "$(sed -n '107p' "$WORK/crlf.txt" | tr -d '\r')"
+}
+
+case_stream_cut_put_dry_run() {
+    mk_big big.txt
+    OUT=$("$HASHLINE" patch "$WORK/big.txt" "CUT 100..102 @m
+PUT @m <110" --dry-run 2>&1)
+    assert_exit "stream CUT/PUT dry-run exits 0" 0 $?
+    assert_contains "stream CUT/PUT dry-run shows removed" "$OUT" "-line 100"
+    assert_contains "stream CUT/PUT dry-run shows added" "$OUT" "+line 100"
+    assert_eq "stream CUT/PUT dry-run leaves file untouched" "line 100" "$(sed -n '100p' "$WORK/big.txt")"
+}
+
+case_stream_cut_put_verbose() {
+    mk_big big.txt
+    OUT=$("$HASHLINE" patch "$WORK/big.txt" "CUT 100..102 @m
+PUT @m <110" --verbose 2>&1)
+    assert_exit "stream CUT/PUT verbose exits 0" 0 $?
+    assert_contains "stream CUT/PUT verbose header" "$OUT" "big.txt#"
+    assert_contains "stream CUT/PUT verbose shows moved line" "$OUT" "line 100"
+}
+
+case_stream_cut_put_fallback_long_jump() {
+    # A cut longer than the run it jumps over falls back to the normal
+    # path (the LCS would report the jumped-over lines as moved), but
+    # the result is still correct.
+    mk_big big.txt
+    OUT=$("$HASHLINE" patch "$WORK/big.txt" "CUT 100..110 @m
+PUT @m <115" 2>&1)
+    assert_exit "stream CUT/PUT long jump exits 0" 0 $?
+    assert_eq "stream CUT/PUT long jump line count" "150" "$(wc -l < "$WORK/big.txt" | tr -d ' ')"
+    assert_eq "stream CUT/PUT long jump line 100" "line 111" "$(sed -n '100p' "$WORK/big.txt")"
+    assert_eq "stream CUT/PUT long jump line 104" "line 100" "$(sed -n '104p' "$WORK/big.txt")"
+}
+
+case_stream_cut_put_fallback_missing_register() {
+    mk_big big.txt
+    OUT=$("$HASHLINE" patch "$WORK/big.txt" "PUT @nope <5" 2>&1)
+    assert_exit "stream PUT missing register exits 1" 1 $?
+    assert_contains "stream PUT missing register errors" "$OUT" "ERR"
+    assert_eq "stream PUT missing register leaves file untouched" "line 1" "$(sed -n '1p' "$WORK/big.txt")"
+}
+
 
 # Patch semantics / atomicity
 # ═════════════════════════════════════════════════════════════════════
@@ -1404,6 +1495,15 @@ t "stream: crlf"                         case_stream_crlf
 t "stream: dry-run"                      case_stream_dry_run
 t "stream: verbose"                      case_stream_verbose
 t "stream: emit-anchors"                 case_stream_emit_anchors
+t "stream: cut/put move down"            case_stream_cut_put_move_down
+t "stream: cut/put move up"              case_stream_cut_put_move_up
+t "stream: cut/put to head"              case_stream_cut_put_to_head
+t "stream: cut without put"              case_stream_cut_without_put
+t "stream: cut/put crlf"                 case_stream_cut_put_crlf
+t "stream: cut/put dry-run"              case_stream_cut_put_dry_run
+t "stream: cut/put verbose"              case_stream_cut_put_verbose
+t "stream: cut/put long-jump fallback"   case_stream_cut_put_fallback_long_jump
+t "stream: cut/put missing register"     case_stream_cut_put_fallback_missing_register
 
 t "patch: atomic batch on stale"         case_atomic_batch_on_stale
 t "patch: stdin multi-op"                case_patch_stdin_multi_op
