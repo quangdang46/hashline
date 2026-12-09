@@ -402,7 +402,7 @@ fn daemon_route(command: &Commands) -> Option<(&'static str, Value)> {
             // daemon route builds a text `patch` argument, so a JSON
             // document would be parsed as DSL and rejected. Run locally
             // instead (same precedent as ranged reads).
-            if cmd.input_format == crate::cli::InputFormat::Json {
+            if cmd.input_format == hashline::cli::InputFormat::Json {
                 return None;
             }
             Some((
@@ -1106,7 +1106,7 @@ mod tests {
             safe: true,
             emit_anchors: false,
             strict: false,
-            input_format: crate::cli::InputFormat::Text,
+            input_format: hashline::cli::InputFormat::Text,
         });
         assert!(daemon_route(&patch_safe).is_none());
 
@@ -1179,7 +1179,7 @@ mod tests {
             safe: false,
             emit_anchors: true,
             strict: false,
-            input_format: crate::cli::InputFormat::Text,
+            input_format: hashline::cli::InputFormat::Text,
         });
         let (name, args) = daemon_route(&patch).unwrap();
         assert_eq!(name, "patch");
@@ -1200,7 +1200,7 @@ mod tests {
 
         // Structured JSON input is never routed to the daemon.
         let patch_json_input = Commands::Patch(PatchCmd {
-            input_format: crate::cli::InputFormat::Json,
+            input_format: hashline::cli::InputFormat::Json,
             ..match &patch {
                 Commands::Patch(c) => c.clone(),
                 _ => unreachable!(),
