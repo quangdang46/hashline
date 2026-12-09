@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 #[derive(Parser)]
@@ -111,6 +111,21 @@ pub struct PatchCmd {
     #[arg(long)]
     #[serde(default)]
     pub strict: bool,
+    /// Input format of the patch argument: `text` (the DSL, default) or
+    /// `json` (structured `{"operations": [...]}` — see `json_patch`).
+    #[arg(long, value_enum, default_value_t = InputFormat::Text)]
+    #[serde(default)]
+    pub input_format: InputFormat,
+}
+
+/// Patch input format: the text DSL (default) or structured JSON.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
+pub enum InputFormat {
+    #[default]
+    #[value(name = "text")]
+    Text,
+    #[value(name = "json")]
+    Json,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
