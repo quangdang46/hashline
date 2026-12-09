@@ -734,6 +734,10 @@ fn handle_verify(file: &str, anchors: &[String], json: bool) -> ToolOutput {
     }
 }
 
+// Eight params: the eighth is the opt-in file lock (issue #131).
+// Grouping them into a struct would churn every call site for no
+// behaviour change, so the lint is allowed here.
+#[allow(clippy::too_many_arguments)]
 fn handle_patch(
     file: &str,
     patch_str: Option<&str>,
