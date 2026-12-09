@@ -150,7 +150,8 @@ const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 /// *lexical* — it never touches the filesystem, so it works for paths that
 /// do not exist yet and cannot fail. Two spellings of the same file
 /// (`./a.txt`, `dir/../a.txt`, `a\b.txt` vs `a/b.txt`) share one history.
-fn canonical_key(path: &str) -> String {
+/// Also used by the CLI snapshot commands to predict the stored path.
+pub(crate) fn canonical_key(path: &str) -> String {
     let unified = path.replace('\\', "/");
     let absolute = unified.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
