@@ -18,54 +18,64 @@ pub fn is_structural_closer(trimmed: &str) -> bool {
         || trimmed == "end"
 }
 
-/// Given a replacement payload (lines to insert) and the range it replaces
-/// (`start_line` and `end_line`, 1-indexed), detect and report any boundary issues.
-///
-/// Returns warnings describing detected issues. Does NOT modify the payload.
-pub fn detect_boundary_issues(
+/// Number of visible lines in a slice that may carry a phantom trailing
+/// empty entry — the segment `split('\n')` yields after the final newline.
+/// It is not a real line, so boundary probes must not read it as "the line
+/// below the range" (a payload ending in "" would false-positive as a
+/// boundary echo).
+fn visible_len(total_len: usize, last_is_empty: bool) -> usize {
+    if total_len > 0 && last_is_empty {
+        total_len - 1
+    } else {
+        total_len
+    }
+}
+
+/// Shared core of the boundary checks below. `line_at` maps a 1-indexed
+/// original line number to its content (`None` past the end); `len` is the
+/// raw slice length (phantom trailing entry included) and `visible`
+/// excludes the phantom. The two public variants differ only in how they
+/// feed lines in — `&[LineEntry]` for the normal path, `&[&str]` for the
+/// stream path — so warning text and repair decisions are identical by
+/// construction.
+fn detect_boundary_issues_with<F>(
     payload: &[String],
     start_line: usize,
     end_line: usize,
-    entries: &[crate::document::LineEntry],
-) -> Vec<String> {
+    line_at: F,
+    len: usize,
+    visible: usize,
+) -> Vec<String>
+where
+    F: Fn(usize) -> Option<&str>,
+{
     let mut warnings = Vec::new();
-    if payload.is_empty() || entries.is_empty() {
+    if payload.is_empty() || len == 0 {
         return warnings;
     }
 
-    let entries_len = entries.len();
-    // `entries` may carry a phantom trailing empty entry — the segment
-    // `split('\n')` yields after the final newline. It is not a real line,
-    // so boundary probes must not read it as "the line below the range"
-    // (a payload ending in "" would false-positive as a boundary echo).
-    let visible_len = if entries_len > 0 && entries[entries_len - 1].content.is_empty() {
-        entries_len - 1
-    } else {
-        entries_len
-    };
-
     // Check for boundary echo: payload's first line matches content just above range
-    if start_line > 1 && start_line <= entries_len {
-        let line_above = &entries[start_line - 2].content;
-        if payload[0] == *line_above {
-            warnings.push(
-                "Boundary echo detected: first payload line duplicates the line above the range. \
-                 Use SWAP on the range whose content actually changes."
-                    .to_string(),
-            );
-        }
+    if start_line > 1
+        && start_line <= len
+        && line_at(start_line - 1).is_some_and(|above| payload[0] == above)
+    {
+        warnings.push(
+            "Boundary echo detected: first payload line duplicates the line above the range. \
+             Use SWAP on the range whose content actually changes."
+                .to_string(),
+        );
     }
 
     // Check for boundary echo: payload's last line matches content just below range
-    if end_line < visible_len {
-        let line_below = &entries[end_line].content;
-        if payload.last().is_some_and(|p| p == line_below) {
-            warnings.push(
-                "Boundary echo detected: last payload line duplicates the line below the range. \
-                 Use SWAP on the range whose content actually changes."
-                    .to_string(),
-            );
-        }
+    if end_line < visible
+        && line_at(end_line + 1)
+            .is_some_and(|below| payload.last().is_some_and(|p| p == below))
+    {
+        warnings.push(
+            "Boundary echo detected: last payload line duplicates the line below the range. \
+             Use SWAP on the range whose content actually changes."
+                .to_string(),
+        );
     }
 
     // Check for dropped suffix closers: range deletes structural closers
@@ -73,8 +83,8 @@ pub fn detect_boundary_issues(
     let payload_has_closer = payload.iter().any(|l| is_structural_closer(l.trim()));
     if !payload_has_closer {
         let mut deleted_closers = 0;
-        for i in start_line..=end_line.min(visible_len) {
-            if is_structural_closer(entries[i - 1].content.trim()) {
+        for i in start_line..=end_line.min(visible) {
+            if line_at(i).is_some_and(|content| is_structural_closer(content.trim())) {
                 deleted_closers += 1;
             }
         }
@@ -90,56 +100,76 @@ pub fn detect_boundary_issues(
     warnings
 }
 
-/// Conservative boundary-echo REPAIR (Phase 7).
+/// Given a replacement payload (lines to insert) and the range it replaces
+/// (`start_line` and `end_line`, 1-indexed), detect and report any boundary issues.
 ///
-/// Upgrades the boundary-echo *warning* into an actual *repair* when the
-/// evidence is exact-text equality — no parser, no delimiter arithmetic:
-///
-/// 1. **Two-sided echo**: the payload's first line exactly equals the surviving
-///    line just above the range AND its last line exactly equals the surviving
-///    line just below. The model restated unchanged wrapper lines on both
-///    sides; drop both edges. Only when `leading + trailing < payload.len()`
-///    (the payload still has real content) — otherwise it's ambiguous.
-/// 2. **Single-sided echo on a structural closer**: the payload's edge is a
-///    pure closing delimiter (`}`, `)` etc.) that exactly equals the surviving
-///    boundary line, and the payload is long enough to be the widened range's
-///    full content. Dropping a single structural closer is safe by text proof.
-///
-/// Returns the repaired payload plus a warning describing the repair, or
-/// `None` when no safe repair applies.
-pub fn repair_boundary_echo(
+/// Returns warnings describing detected issues. Does NOT modify the payload.
+pub fn detect_boundary_issues(
     payload: &[String],
     start_line: usize,
     end_line: usize,
     entries: &[crate::document::LineEntry],
-) -> Option<(Vec<String>, String)> {
-    if payload.is_empty() || entries.is_empty() {
+) -> Vec<String> {
+    let len = entries.len();
+    let visible = visible_len(len, entries.last().is_some_and(|e| e.content.is_empty()));
+    let line_at = |i: usize| {
+        i.checked_sub(1)
+            .and_then(|j| entries.get(j))
+            .map(|e| e.content.as_str())
+    };
+    detect_boundary_issues_with(payload, start_line, end_line, line_at, len, visible)
+}
+
+/// Lines-based variant of [`detect_boundary_issues`] for the stream path:
+/// `lines` is the file's normalized lines exactly as `FileContent::lines`
+/// returns them (phantom trailing entry included). Decisions match the
+/// normal path exactly because both go through the same core.
+pub fn detect_boundary_issues_lines(
+    payload: &[String],
+    start_line: usize,
+    end_line: usize,
+    lines: &[&str],
+) -> Vec<String> {
+    let len = lines.len();
+    let visible = visible_len(len, lines.last().is_some_and(|l| l.is_empty()));
+    let line_at = |i: usize| i.checked_sub(1).and_then(|j| lines.get(j).copied());
+    detect_boundary_issues_with(payload, start_line, end_line, line_at, len, visible)
+}
+
+/// Shared core of the boundary-echo repair below; see
+/// [`detect_boundary_issues_with`] for the `line_at` / `len` / `visible`
+/// contract.
+fn repair_boundary_echo_with<F>(
+    payload: &[String],
+    start_line: usize,
+    end_line: usize,
+    line_at: F,
+    len: usize,
+    visible: usize,
+) -> Option<(Vec<String>, String)>
+where
+    F: Fn(usize) -> Option<&str>,
+{
+    if payload.is_empty() || len == 0 {
         return None;
     }
-    let entries_len = entries.len();
-    // Phantom trailing empty entry — see `detect_boundary_issues`.
-    let visible_len = if entries_len > 0 && entries[entries_len - 1].content.is_empty() {
-        entries_len - 1
-    } else {
-        entries_len
-    };
 
     // Detect leading edge duplicate (payload[0] == line above range).
-    let leading = if start_line > 1 && start_line <= entries_len {
-        let line_above = &entries[start_line - 2].content;
-        if payload[0] == *line_above { 1 } else { 0 }
+    let leading = if start_line > 1
+        && start_line <= len
+        && line_at(start_line - 1).is_some_and(|above| payload[0] == above)
+    {
+        1
     } else {
         0
     };
 
     // Detect trailing edge duplicate (payload.last == line below range).
-    let trailing = if end_line < visible_len {
-        let line_below = &entries[end_line].content;
-        if payload.last().is_some_and(|p| p == line_below) {
-            1
-        } else {
-            0
-        }
+    let trailing = if end_line < visible
+        && line_at(end_line + 1)
+            .is_some_and(|below| payload.last().is_some_and(|p| p == below))
+    {
+        1
     } else {
         0
     };
@@ -184,6 +214,55 @@ pub fn repair_boundary_echo(
     }
 
     None
+}
+
+/// Conservative boundary-echo REPAIR (Phase 7).
+///
+/// Upgrades the boundary-echo *warning* into an actual *repair* when the
+/// evidence is exact-text equality — no parser, no delimiter arithmetic:
+///
+/// 1. **Two-sided echo**: the payload's first line exactly equals the surviving
+///    line just above the range AND its last line exactly equals the surviving
+///    line just below. The model restated unchanged wrapper lines on both
+///    sides; drop both edges. Only when `leading + trailing < payload.len()`
+///    (the payload still has real content) — otherwise it's ambiguous.
+/// 2. **Single-sided echo on a structural closer**: the payload's edge is a
+///    pure closing delimiter (`}`, `)` etc.) that exactly equals the surviving
+///    boundary line, and the payload is long enough to be the widened range's
+///    full content. Dropping a single structural closer is safe by text proof.
+///
+/// Returns the repaired payload plus a warning describing the repair, or
+/// `None` when no safe repair applies.
+pub fn repair_boundary_echo(
+    payload: &[String],
+    start_line: usize,
+    end_line: usize,
+    entries: &[crate::document::LineEntry],
+) -> Option<(Vec<String>, String)> {
+    let len = entries.len();
+    let visible = visible_len(len, entries.last().is_some_and(|e| e.content.is_empty()));
+    let line_at = |i: usize| {
+        i.checked_sub(1)
+            .and_then(|j| entries.get(j))
+            .map(|e| e.content.as_str())
+    };
+    repair_boundary_echo_with(payload, start_line, end_line, line_at, len, visible)
+}
+
+/// Lines-based variant of [`repair_boundary_echo`] for the stream path:
+/// `lines` is the file's normalized lines exactly as `FileContent::lines`
+/// returns them (phantom trailing entry included). Decisions match the
+/// normal path exactly because both go through the same core.
+pub fn repair_boundary_echo_lines(
+    payload: &[String],
+    start_line: usize,
+    end_line: usize,
+    lines: &[&str],
+) -> Option<(Vec<String>, String)> {
+    let len = lines.len();
+    let visible = visible_len(len, lines.last().is_some_and(|l| l.is_empty()));
+    let line_at = |i: usize| i.checked_sub(1).and_then(|j| lines.get(j).copied());
+    repair_boundary_echo_with(payload, start_line, end_line, line_at, len, visible)
 }
 
 #[cfg(test)]
@@ -287,5 +366,40 @@ mod tests {
         let entries = vec![make_entry("same line")];
         let warnings = detect_boundary_issues(&payload, 2, 2, &entries);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn test_lines_variants_match_entries_variants() {
+        // The lines-based variants must agree with the entries-based ones on
+        // identical content, including the phantom trailing entry.
+        let payload = vec![
+            "fn old() {".to_string(),
+            "    let x = 1;".to_string(),
+            "}".to_string(),
+        ];
+        let entries = vec![
+            make_entry("fn old() {"),
+            make_entry("    let x = 2;"),
+            make_entry("}"),
+        ];
+        let lines: Vec<&str> = vec!["fn old() {", "    let x = 2;", "}", ""];
+        assert_eq!(
+            detect_boundary_issues(&payload, 2, 2, &entries),
+            detect_boundary_issues_lines(&payload, 2, 2, &lines)
+        );
+        assert_eq!(
+            repair_boundary_echo(&payload, 2, 2, &entries),
+            repair_boundary_echo_lines(&payload, 2, 2, &lines)
+        );
+        // No phantom: a file without a trailing newline.
+        let lines_no_phantom: Vec<&str> = vec!["fn old() {", "    let x = 2;", "}"];
+        assert_eq!(
+            detect_boundary_issues_lines(&payload, 2, 2, &lines_no_phantom),
+            detect_boundary_issues(&payload, 2, 2, &entries)
+        );
+        assert_eq!(
+            repair_boundary_echo_lines(&payload, 2, 2, &lines_no_phantom),
+            repair_boundary_echo(&payload, 2, 2, &entries)
+        );
     }
 }
