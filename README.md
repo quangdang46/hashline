@@ -367,7 +367,7 @@ INS.POST 2:
 
 ## FAQ
 
-**Does `hashline` work with Claude Code's built-in tools?** Yes — `hashline mcp` exposes a stdio MCP server with 8 tools (`read`, `patch`, `write`, `find_block`, `search`, `verify`, `remove_file`, `rename_file`) and file resources (`hashline://file/<path>` URIs via `resources/list` + `resources/read`) that any MCP-capable agent can call, plus `prompts/list` + `prompts/get`, request cancellation (`notifications/cancelled`), progress notifications for long operations, and roots support (`roots/list`, scoping `resources/list` to the client's workspace roots). The install script auto-configures it.
+**Does `hashline` work with Claude Code's built-in tools?** Yes — `hashline mcp` exposes a stdio MCP server (newline-delimited or `Content-Length` framed input; responses are newline-delimited) with 8 tools (`read`, `patch`, `write`, `find_block`, `search`, `verify`, `remove_file`, `rename_file`) and file resources (`hashline://file/<path>` URIs via `resources/list` + `resources/read`) that any MCP-capable agent can call, plus `prompts/list` + `prompts/get`, request cancellation (`notifications/cancelled`), progress notifications for long operations, and roots support (`roots/list`, scoping `resources/list` to the client's workspace roots). The install script auto-configures it.
 
 **Can I use `hashline` as a daemon?** Yes — `hashline serve` runs a background daemon that accepts JSON-RPC over Unix socket (default: `~/.hashline/daemon.sock`) or HTTP (`--http 17300`). Set `HASHLINE_URL` to route CLI calls through it.
 
