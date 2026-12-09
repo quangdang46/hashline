@@ -515,7 +515,10 @@ mod tests {
             }
         }
         let expected: Vec<usize> = (1..=seen.len()).collect();
-        assert_eq!(seen, expected, "JSON {json}: line numbers are not 1..=n op positions");
+        assert_eq!(
+            seen, expected,
+            "JSON {json}: line numbers are not 1..=n op positions"
+        );
         assert!(jw.is_empty(), "unexpected JSON warnings for {json}: {jw:?}");
     }
 
