@@ -1816,8 +1816,8 @@ pub(crate) fn read_requests<R: BufRead>(
         if obj.get("method").and_then(Value::as_str).is_none() {
             // No method: a response to a server-initiated request, or a
             // malformed line. Responses carry `id` plus `result`/`error`.
-            let is_response = obj.contains_key("id")
-                && (obj.contains_key("result") || obj.contains_key("error"));
+            let is_response =
+                obj.contains_key("id") && (obj.contains_key("result") || obj.contains_key("error"));
             if is_response {
                 if let Some(roots) = &roots {
                     let _ = roots.response_tx.send(ClientResponse {
@@ -3226,10 +3226,7 @@ mod tests {
         assert!(resp.error.is_none(), "{resp:?}");
         assert!(session.roots_supported);
         // `roots: {}` (no listChanged) still counts as support.
-        let resp = handle_request(
-            &initialize_request(json!({ "roots": {} })),
-            &mut session,
-        );
+        let resp = handle_request(&initialize_request(json!({ "roots": {} })), &mut session);
         assert!(resp.error.is_none(), "{resp:?}");
         assert!(session.roots_supported);
         // No roots capability at all: roots stay unknown.
@@ -3415,8 +3412,7 @@ mod tests {
                 })
                 .unwrap();
         });
-        let roots =
-            fetch_roots(&mut session, Duration::from_secs(5)).expect("fetch must succeed");
+        let roots = fetch_roots(&mut session, Duration::from_secs(5)).expect("fetch must succeed");
         handle.join().unwrap();
         assert_eq!(roots.len(), 1, "{roots:?}");
         assert_eq!(roots[0].path, ws_c);
