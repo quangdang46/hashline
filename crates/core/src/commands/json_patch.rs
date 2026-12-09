@@ -473,12 +473,43 @@ mod tests {
     use super::*;
     use crate::parser::parse_patch;
 
-    /// JSON and DSL must lower to the *same* edits for the equivalent op.
+    /// JSON and DSL must lower to the *same* edits for the equivalent op,
+    /// except `line_num`: the DSL counts patch-text lines (so the second op
+    /// in a multi-op patch has a line number past its payload), while JSON
+    /// numbers operations 1..=n. The numbering only feeds error messages
+    /// and op counting, where 1..=n is the right semantic for JSON.
+    fn normalize_line_num(edit: &Edit) -> Edit {
+        let mut e = edit.clone();
+        match &mut e {
+            Edit::Insert { line_num, .. }
+            | Edit::Delete { line_num, .. }
+            | Edit::Block { line_num, .. }
+            | Edit::Cut { line_num, .. }
+            | Edit::Paste { line_num, .. } => *line_num = 0,
+        }
+        e
+    }
+
     fn assert_same_as_dsl(json: &str, dsl: &str) {
         let (je, jw) = parse_json_patch(json).unwrap();
         let (de, _dw, _fo, aborted) = parse_patch(dsl);
         assert!(!aborted, "DSL fixture aborted: {dsl}");
-        assert_eq!(je, de, "JSON {json} vs DSL {dsl}");
+        let je_norm: Vec<Edit> = je.iter().map(normalize_line_num).collect();
+        let de_norm: Vec<Edit> = de.iter().map(normalize_line_num).collect();
+        assert_eq!(je_norm, de_norm, "JSON {json} vs DSL {dsl}");
+        // JSON line numbers are the 1-based operation positions.
+        let mut next = 1usize;
+        for e in &je {
+            let ln = match e {
+                Edit::Insert { line_num, .. }
+                | Edit::Delete { line_num, .. }
+                | Edit::Block { line_num, .. }
+                | Edit::Cut { line_num, .. }
+                | Edit::Paste { line_num, .. } => *line_num,
+            };
+            assert_eq!(ln, next, "JSON {json}: expected op line_num {next}, got {ln}");
+            next += 1;
+        }
         assert!(jw.is_empty(), "unexpected JSON warnings for {json}: {jw:?}");
     }
 
