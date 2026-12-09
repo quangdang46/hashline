@@ -960,6 +960,12 @@ mod tests {
             file: PathBuf::from("demo.txt"),
             json: false,
             no_cache: false,
+
+            range: None,
+
+            offset: None,
+
+            limit: None,
         }));
         let _ = Duration::from_secs(0); // keep imports honest when cfg strips code
     }
