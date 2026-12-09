@@ -292,7 +292,7 @@ impl Editor {
                     applied_edits: 0,
                     hash: fc.hash.clone(),
                     warnings,
-                    text: text.clone(),
+                    text: text.to_string(),
                     dry_run,
                     aborted: true,
                 });
@@ -370,7 +370,7 @@ impl Editor {
                     let recovery = crate::recovery::Recovery::new(&*self.snapshot_store);
                     let args = crate::recovery::RecoveryArgs {
                         path: path_key.to_string(),
-                        current_text: text.clone(),
+                        current_text: text.to_string(),
                         file_hash,
                         edits: resolved.clone(),
                     };
@@ -430,7 +430,7 @@ impl Editor {
         // instead of spinning. Compare the LF-normalized result against the
         // LF-normalized original (`text`), not the EOL-restored `final_text`,
         // or CRLF files would never register as no-ops.
-        let was_noop = result == *text;
+        let was_noop = result.as_str() == text.as_ref();
         if !dry_run && self.config.noop_guard_enabled {
             let fp = crate::noop_guard::fingerprint(patch_str);
             let path_str = path.to_string_lossy();
