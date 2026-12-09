@@ -162,6 +162,7 @@ mod tests {
             json: false,
             verbose: false,
             emit_anchors: false,
+            strict: false,
         });
 
         assert_eq!(output_mode_for(&command), OutputMode::Compact);

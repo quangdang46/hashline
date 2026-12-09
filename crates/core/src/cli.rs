@@ -105,6 +105,12 @@ pub struct PatchCmd {
     #[arg(long)]
     #[serde(default)]
     pub emit_anchors: bool,
+    /// Strict mode (issue #131): reject patches that anchor existing lines
+    /// by bare line number (`N`) with no content hash. Also enabled via
+    /// `HASHLINE_STRICT=1`. Qualified `N:hh` anchors are unaffected.
+    #[arg(long)]
+    #[serde(default)]
+    pub strict: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]

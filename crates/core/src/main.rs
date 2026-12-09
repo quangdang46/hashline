@@ -1098,6 +1098,7 @@ mod tests {
             verbose: false,
             safe: true,
             emit_anchors: false,
+            strict: false,
         });
         assert!(daemon_route(&patch_safe).is_none());
 
@@ -1169,6 +1170,7 @@ mod tests {
             verbose: false,
             safe: false,
             emit_anchors: true,
+            strict: false,
         });
         let (name, args) = daemon_route(&patch).unwrap();
         assert_eq!(name, "patch");

@@ -100,6 +100,7 @@ mod tests {
             json: false,
             verbose: false,
             emit_anchors: false,
+            strict: false,
         });
         assert_eq!(command_name(&cmd), "patch");
     }
