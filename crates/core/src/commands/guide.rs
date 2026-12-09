@@ -258,6 +258,10 @@ pub fn run<W: Write, E: Write>(
     • remove_file — delete a file
     • rename_file — rename (move) a file
 
+  It also exposes file resources (resources/list + resources/read):
+  files seen this session as hashline://file/<path> URIs; a resource
+  read returns the same anchored listing as the read tool.
+
   Configure in claude_desktop_config.json / .cursor/mcp.json:
     {
       "mcpServers": {

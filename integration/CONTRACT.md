@@ -169,6 +169,7 @@ Prints a unified-diff-like snippet to stdout (`@@ -- ++ @@` + `-old`/`+new` line
 - `verify <file> N:hhhh ... [--json]` → text `OK file=<p> checked=<n> ok=<n> stale=<n> missing=<n>` + one `N:hhhh OK|STALE actual=zzzz|MISSING` row per anchor; JSON `{file, hash, checked, ok, stale, missing, results:[{n,hash,status,actual}]}`. Prints the full report, then fails with `STALE_ANCHOR` (first stale) or `HASH_NOT_FOUND` (first missing).
 - `stats <file> [--json]` → text `OK <path>#<hash> lines=<n> bytes=<b> newline=lf|crlf|cr bom=yes|no trailing_newline=yes|no`; JSON `{file, hash, line_count, bytes, newline, bom, trailing_newline}`. No per-line hashing.
 - MCP exposes all of the above as tools (`read`, `patch`, `write`, `find_block`, `search`, `verify`, `remove_file`, `rename_file`). The MCP `patch` tool returns the full fresh anchor listing by default (pass `return_updated_anchors: false` to opt out; dry-run never returns it).
+- MCP resources: `resources/list` returns the files this server has seen as `hashline://file/<path>` resources (`{uri, name, description, mimeType: "text/plain"}`); `resources/read` with `{"uri": "hashline://file/<path>"}` returns `{contents: [{uri, mimeType: "text/plain", text}]}` where `text` is the same anchored `[path#HASH]` + `N:hhhh|content` listing as `read`. The path in the URI is percent-encoded (`#`, `?`, spaces, non-ASCII as `%XX`; `/` kept as separator). A malformed URI or a missing file is a JSON-RPC `-32602` error.
 
 ---
 

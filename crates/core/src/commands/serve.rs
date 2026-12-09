@@ -733,6 +733,8 @@ fn handle_http(mut stream: TcpStream, token: &str) -> io::Result<()> {
 
     let response = if request.method == "tools/call"
         || request.method == "tools/list"
+        || request.method == "resources/list"
+        || request.method == "resources/read"
         || request.method == "initialize"
         || request.method == "ping"
     {

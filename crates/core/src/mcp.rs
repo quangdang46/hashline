@@ -1,7 +1,9 @@
 //! MCP (Model Context Protocol) server for hashline.
 //!
-//! Runs over stdio and exposes hashline operations as MCP tools.
-//! Supports: initialize, tools/list, tools/call for all hashline operations.
+//! Runs over stdio and exposes hashline operations as MCP tools, plus
+//! files as `hashline://file/<path>` resources (resources/list,
+//! resources/read). Supports: initialize, tools/list, tools/call for
+//! all hashline operations.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
@@ -141,7 +143,14 @@ Critical rules:
 
 Tools: read, patch, write, find_block, search, verify, remove_file, rename_file.
 Use write for new files, patch for existing-file edits. See patch's parameter
-schema for grammar, payload escaping, MCP examples, results and write limits.";
+schema for grammar, payload escaping, MCP examples, results and write limits.
+
+Resources: files this server has seen are also addressable as
+hashline://file/<path> URIs — resources/list discovers them and
+resources/read returns the same anchored [path#HASH] + N:hhhh|content
+listing as read, so its anchors can be used in patch directly. The path
+in a URI is percent-encoded (#, ?, spaces and non-ASCII as %XX; / stays
+the separator).";
 
 const MCP_PATCH_FORMAT: &str = r#"Textual operations separated by newlines. Headers use 1-based line numbers; copy N:hhhh from read for hash validation at N (v1 N:hh anchors are still accepted). A trailing colon introduces payload on following lines.
 
@@ -1296,6 +1305,167 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, JsonRpcError> {
 }
 
 // ---------------------------------------------------------------------------
+// MCP resources — files as `hashline://file/<path>` URIs (issue #133)
+// ---------------------------------------------------------------------------
+
+/// URI scheme for file resources. The path after the prefix is the
+/// filesystem path as the `read` tool would accept it (relative or
+/// absolute), percent-encoded so `#`, `?`, spaces and non-ASCII bytes
+/// survive transport. `/` is kept as the path separator; every other
+/// byte outside the unreserved set is `%XX` (uppercase hex).
+const RESOURCE_URI_PREFIX: &str = "hashline://file/";
+
+/// Percent-encode a filesystem path for a resource URI. Operates on the
+/// lossy UTF-8 form — MCP parameters are JSON strings, so a non-UTF-8
+/// path is already out of scope for the `read` tool too.
+fn encode_resource_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Decode the percent-encoded path of a resource URI. A truncated or
+/// invalid `%XX` escape, or a decoded path that is not valid UTF-8, is a
+/// -32602 (invalid params) — the URI names the resource, so a malformed
+/// one is a parameter problem.
+fn decode_resource_path(encoded: &str) -> Result<String, JsonRpcError> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = encoded.get(i + 1..i + 3).ok_or_else(|| JsonRpcError {
+                code: -32602,
+                message: format!("malformed resource URI: truncated percent-escape in '{encoded}'"),
+                data: None,
+            })?;
+            let v = u8::from_str_radix(hex, 16).map_err(|_| JsonRpcError {
+                code: -32602,
+                message: format!("malformed resource URI: invalid percent-escape '%{hex}'"),
+                data: None,
+            })?;
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| JsonRpcError {
+        code: -32602,
+        message: "malformed resource URI: path is not valid UTF-8 after decoding".to_string(),
+        data: None,
+    })
+}
+
+/// Build the resource URI for a path, as advertised by `resources/list`.
+fn resource_uri_for(path: &Path) -> String {
+    format!("{RESOURCE_URI_PREFIX}{}", encode_resource_path(path))
+}
+
+/// Parse a `hashline://file/...` URI back into a filesystem path. Any
+/// other scheme, a missing path, or a NUL byte is a -32602. No sandbox
+/// is applied here — the `read` tool accepts any path too, so a resource
+/// read has exactly the same reach; the URI is only an addressing form.
+fn parse_resource_uri(uri: &str) -> Result<String, JsonRpcError> {
+    let Some(encoded) = uri.strip_prefix(RESOURCE_URI_PREFIX) else {
+        return Err(JsonRpcError {
+            code: -32602,
+            message: format!(
+                "unknown resource URI: expected '{RESOURCE_URI_PREFIX}<path>', got '{uri}'"
+            ),
+            data: None,
+        });
+    };
+    if encoded.is_empty() {
+        return Err(JsonRpcError {
+            code: -32602,
+            message: "resource URI names no file: expected 'hashline://file/<path>'".to_string(),
+            data: None,
+        });
+    }
+    let decoded = decode_resource_path(encoded)?;
+    if decoded.contains('\0') {
+        return Err(JsonRpcError {
+            code: -32602,
+            message: "resource URI path contains a NUL byte".to_string(),
+            data: None,
+        });
+    }
+    Ok(decoded)
+}
+
+/// `resources/list`: the files this server process has seen (the
+/// process-global cache, capped at 64 entries) as `hashline://file/...`
+/// resources. Never a directory scan — an unseen file is still readable
+/// via `resources/read` with a directly-constructed URI, or via the
+/// `read` tool. An empty cache lists no resources, which is honest,
+/// not an error.
+fn resource_list() -> Value {
+    let resources: Vec<Value> = crate::cache::cached_paths()
+        .iter()
+        .map(|path| {
+            let display = path.display().to_string();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| display.clone());
+            serde_json::json!({
+                "uri": resource_uri_for(path),
+                "name": name,
+                "description": format!("Anchored file content, same format as the read tool ({display})"),
+                "mimeType": "text/plain",
+            })
+        })
+        .collect();
+    serde_json::json!({ "resources": resources })
+}
+
+/// `resources/read`: fetch one `hashline://file/...` resource. Returns
+/// the same anchored `[path#HASH]` + `N:hhhh|content` listing as the
+/// `read` tool (compact text, no per-line JSON — see `handle_read` for
+/// why), so anchors from a resource read can be used in `patch`
+/// directly. A missing file is a JSON-RPC error (-32602: the URI names
+/// a resource that does not exist), not an empty result.
+fn handle_resource_read(uri: &str) -> Result<Value, JsonRpcError> {
+    let path = parse_resource_uri(uri)?;
+    let fc = crate::cache::load(Path::new(&path)).map_err(|e| JsonRpcError {
+        code: -32602,
+        message: e.to_string(),
+        data: Some(serde_json::json!({ "kind": e.kind() })),
+    })?;
+    let entries = visible_entries(&fc);
+    let mut text = format!(
+        "[{}#{}]\n",
+        crate::output::escape_compact_field(&fc.path.display().to_string()),
+        fc.hash
+    );
+    for (i, entry) in entries.iter().enumerate() {
+        text.push_str(&format!(
+            "{}:{}|{}\n",
+            i + 1,
+            hash::format_short_hash16(entry.short_hash16),
+            entry.content
+        ));
+    }
+    Ok(serde_json::json!({
+        "contents": [{
+            "uri": uri,
+            "mimeType": "text/plain",
+            "text": text,
+        }],
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // Session
 // ---------------------------------------------------------------------------
 
@@ -1325,7 +1495,7 @@ pub fn handle_request(request: &JsonRpcRequest, session: &mut Session) -> JsonRp
         "initialize" => {
             let info = serde_json::json!({
                 "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "resources": {}},
                 "serverInfo": {
                     "name": "hashline",
                     "version": env!("CARGO_PKG_VERSION")
@@ -1336,6 +1506,22 @@ pub fn handle_request(request: &JsonRpcRequest, session: &mut Session) -> JsonRp
             Ok(info)
         }
         "tools/list" => Ok(serde_json::to_value(tool_list()).unwrap_or_default()),
+        "resources/list" => Ok(resource_list()),
+        "resources/read" => {
+            let uri = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("uri"))
+                .and_then(Value::as_str);
+            match uri {
+                Some(uri) => handle_resource_read(uri),
+                None => Err(JsonRpcError {
+                    code: -32602,
+                    message: "missing 'uri' parameter for resources/read".to_string(),
+                    data: None,
+                }),
+            }
+        }
         "tools/call" => {
             let params = request
                 .params
@@ -2137,6 +2323,149 @@ mod tests {
         assert_eq!(result["serverInfo"]["name"], "hashline");
         assert_eq!(result["protocolVersion"], "2024-11-05");
         assert!(result["capabilities"]["tools"].is_object());
+        assert!(
+            result["capabilities"]["resources"].is_object(),
+            "initialize must advertise the resources capability: {result}"
+        );
+    }
+
+    // ---- MCP resources (issue #133) ---------------------------------------
+
+    fn resources_request(method: &str, params: Value) -> JsonRpcRequest {
+        JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            method: method.into(),
+            params: Some(params),
+            id: Some(json!(1)),
+        }
+    }
+
+    #[test]
+    fn resources_list_advertises_seen_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seen.txt");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        // The cache keys by canonical path, so list entries carry the
+        // canonical spelling (differs from the temp path where /tmp is a
+        // symlink).
+        let canonical = std::fs::canonicalize(&path).unwrap();
+        let file = canonical.to_str().unwrap();
+        // Populate the process-global cache via a read, like a real session.
+        let _ = handle_read(file, false);
+        let req = resources_request("resources/list", json!({}));
+        let resp = handle_request(&req, &mut Session::new());
+        assert!(resp.error.is_none(), "{resp:?}");
+        let resources = resp.result.unwrap()["resources"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let uri = resource_uri_for(&canonical);
+        let entry = resources
+            .iter()
+            .find(|r| r["uri"] == uri)
+            .unwrap_or_else(|| panic!("list must include the file just read: {resources:?}"));
+        assert_eq!(entry["name"], json!("seen.txt"), "{entry}");
+        assert_eq!(entry["mimeType"], json!("text/plain"), "{entry}");
+        assert!(
+            entry["description"].as_str().unwrap().contains(file),
+            "{entry}"
+        );
+        // The advertised URI round-trips to the same path.
+        assert_eq!(parse_resource_uri(&uri).unwrap(), file);
+    }
+
+    #[test]
+    fn resources_read_returns_anchored_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        let file = path.to_str().unwrap();
+        let uri = resource_uri_for(&path);
+        let req = resources_request("resources/read", json!({"uri": uri}));
+        let resp = handle_request(&req, &mut Session::new());
+        assert!(resp.error.is_none(), "{resp:?}");
+        let result = resp.result.unwrap();
+        let contents = result["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0]["uri"], json!(uri));
+        assert_eq!(contents[0]["mimeType"], json!("text/plain"));
+        // Same anchored listing as the read tool, so its anchors patch.
+        let text = contents[0]["text"].as_str().unwrap();
+        assert_eq!(text, handle_read(file, false).text, "{text}");
+        assert!(text.contains("1:"), "{text}");
+        assert!(text.contains("|alpha"), "{text}");
+        assert!(text.contains("|beta"), "{text}");
+    }
+
+    #[test]
+    fn resources_read_missing_file_is_an_error() {
+        let uri = "hashline://file//nonexistent/path/does/not/exist.txt";
+        let req = resources_request("resources/read", json!({"uri": uri}));
+        let resp = handle_request(&req, &mut Session::new());
+        let error = resp.error.as_ref().unwrap();
+        assert_eq!(error.code, -32602, "{resp:?}");
+        assert!(resp.result.is_none());
+    }
+
+    #[test]
+    fn resources_read_rejects_bad_uris() {
+        for uri in [
+            "https://example.com/x.txt",
+            "hashline://other/x.txt",
+            "hashline://file/",
+            "hashline://file/%zz",
+            "hashline://file/%2",
+            "hashline://file/%00",
+        ] {
+            let req = resources_request("resources/read", json!({"uri": uri}));
+            let resp = handle_request(&req, &mut Session::new());
+            assert_eq!(
+                resp.error.as_ref().map(|e| e.code),
+                Some(-32602),
+                "URI {uri} must be rejected with -32602: {resp:?}"
+            );
+        }
+        // Missing `uri` parameter entirely.
+        let req = resources_request("resources/read", json!({}));
+        let resp = handle_request(&req, &mut Session::new());
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(-32602),
+            "{resp:?}"
+        );
+    }
+
+    #[test]
+    fn resource_uri_round_trips_special_chars() {
+        // `?` is not a legal filename character on Windows, so the
+        // on-disk part of this test uses space + `#` only; `?` is covered
+        // below by the pure encode/decode round-trip.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a b#c.txt");
+        std::fs::write(&path, "spaced\n").unwrap();
+        let uri = resource_uri_for(&path);
+        assert!(
+            !uri.contains(' ') && !uri.contains('#'),
+            "special chars must be percent-encoded: {uri}"
+        );
+        assert_eq!(parse_resource_uri(&uri).unwrap(), path.to_str().unwrap());
+        // And the file is readable through the encoded URI.
+        let req = resources_request("resources/read", json!({"uri": uri}));
+        let resp = handle_request(&req, &mut Session::new());
+        assert!(resp.error.is_none(), "{resp:?}");
+        assert!(
+            resp.result.unwrap()["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("|spaced"),
+            "encoded URI must read the file"
+        );
+        // Pure round-trip (no file involved) for `?` and non-ASCII.
+        for name in ["a?b.txt", "café.txt"] {
+            let uri = resource_uri_for(Path::new(name));
+            assert!(!uri.contains('?'), "{uri}");
+            assert_eq!(parse_resource_uri(&uri).unwrap(), name);
+        }
     }
 
     // ---- bd-mcp-surface-2tv regressions ----------------------------------
