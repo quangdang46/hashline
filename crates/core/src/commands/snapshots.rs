@@ -277,9 +277,11 @@ mod tests {
             result.unwrap();
             let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
             assert_eq!(v["snapshots"].as_array().unwrap().len(), 1);
+            // The stored path is the store's canonical key (`\` → `/`
+            // on Windows), not the native spelling.
             assert_eq!(
                 v["snapshots"][0]["file"].as_str().unwrap(),
-                file.to_string_lossy().as_ref()
+                crate::snapshot_store::canonical_key(&file.to_string_lossy())
             );
         });
     }
