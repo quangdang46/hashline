@@ -51,6 +51,9 @@ Format: grouped by release tag (newest first). `Thanks` credits non-maintainer c
 ### Changed
 - **Anchors are now 16-bit (v2, `N:hhhh`)** — `read`, `search`, `verify`, `find-block`, `write`, MCP `read`, `Editor`, and patch output (verbose, JSON changed rows, `--emit-anchors`) all emit 4-hex line hashes instead of 2-hex. The v2 value is the low 16 bits of the same xxh32, so a v2 hash's low byte is the old v1 hash; collision probability per pair drops from ~1/256 to ~1/65536. The parser still accepts legacy `N:hh` anchors (dual format), so old scripts and pasted `read` output keep working.
 
+### Fixed
+- **Snapshot trim is deterministic now** — `recorded_at` is strictly increasing within a process (a per-process monotonic clock: when the wall clock has not advanced since the last record, the timestamp is one past the previous one instead of repeating it), and every ordering that sorts by it breaks ties on (path, hash). Rapid records used to share one millisecond timestamp, leaving the trim victim and newest-first listings to unspecified `read_dir` order — that is how `test_file_store_trims_old_versions` flaked on CI (the victim was sometimes v2 or v3 instead of v1). The store limits (30 paths, 4 versions/path, 64 MiB) and fail-open reads are unchanged. (Issue #131.)
+
 ## [v0.9.26] - 2026-11-24
 
 ### Fixes
