@@ -403,10 +403,10 @@ fn resolve_block_spans(
                                 }
                                 covered = true;
                             }
-                            Edit::Cut { anchor, end, .. } => {
-                                if blank >= anchor.line && blank <= end.line {
-                                    covered = true;
-                                }
+                            Edit::Cut { anchor, end, .. }
+                                if blank >= anchor.line && blank <= end.line =>
+                            {
+                                covered = true;
                             }
                             _ => {}
                         }
