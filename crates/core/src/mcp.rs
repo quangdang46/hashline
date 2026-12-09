@@ -414,7 +414,7 @@ fn lines_json(entries: &[crate::document::LineEntry]) -> Vec<Value> {
 
 fn handle_read(file: &str, json: bool) -> ToolOutput {
     let path = Path::new(file);
-    let fc = match FileContent::load(path) {
+    let fc = match crate::cache::load(path) {
         Ok(fc) => fc,
         Err(e) => return err_output(&e),
     };
@@ -453,7 +453,7 @@ fn handle_read(file: &str, json: bool) -> ToolOutput {
 
 fn handle_find_block(file: &str, anchor_str: &str, json: bool) -> ToolOutput {
     let path = Path::new(file);
-    let fc = match FileContent::load(path) {
+    let fc = match crate::cache::load(path) {
         Ok(fc) => fc,
         Err(e) => return err_output(&e),
     };
@@ -503,6 +503,7 @@ fn handle_remove_file(file: &str, json: bool) -> ToolOutput {
     }
     match std::fs::remove_file(path) {
         Ok(_) => {
+            crate::cache::invalidate(path);
             let structured = serde_json::json!({"success": true, "file": file});
             if json {
                 ok_output(
@@ -538,6 +539,8 @@ fn handle_rename_file(src: &str, dst: &str, json: bool) -> ToolOutput {
     }
     match std::fs::rename(src_path, dst_path) {
         Ok(_) => {
+            crate::cache::invalidate(src_path);
+            crate::cache::invalidate(dst_path);
             let structured = serde_json::json!({"success": true, "src": src, "dst": dst});
             if json {
                 ok_output(
@@ -609,7 +612,7 @@ fn handle_search(
     json: bool,
 ) -> ToolOutput {
     let path = Path::new(file);
-    let fc = match FileContent::load(path) {
+    let fc = match crate::cache::load(path) {
         Ok(fc) => fc,
         Err(e) => return err_output(&e),
     };
@@ -659,7 +662,7 @@ fn handle_search(
 /// print-then-fail behavior.
 fn handle_verify(file: &str, anchors: &[String], json: bool) -> ToolOutput {
     let path = Path::new(file);
-    let fc = match FileContent::load(path) {
+    let fc = match crate::cache::load(path) {
         Ok(fc) => fc,
         Err(e) => return err_output(&e),
     };
@@ -740,7 +743,7 @@ fn handle_patch(
     strict: bool,
 ) -> ToolOutput {
     let path = Path::new(file);
-    let fc = match FileContent::load(path) {
+    let fc = match crate::cache::load(path) {
         Ok(fc) => fc,
         Err(e) => return err_output(&e),
     };
@@ -902,7 +905,12 @@ fn handle_patch(
 
     // Same write-time stale-file guard + post-write byte verification as
     // the CLI patch path.
-    match crate::commands::patch::write_patch_output(path, &final_text, &fc, false) {
+    // The write attempt may have changed the file on disk (or failed
+    // after another writer changed it, which the drift check reports) —
+    // either way the cached entry is no longer trustworthy.
+    let write_result = crate::commands::patch::write_patch_output(path, &final_text, &fc, false);
+    crate::cache::invalidate(path);
+    match write_result {
         Ok(()) => {
             let changed_count =
                 changeset.modified.len() + changeset.inserted.len() + changeset.deleted.len();
@@ -986,12 +994,16 @@ fn handle_write(file: &str, content: &str, force: bool, json: bool) -> ToolOutpu
         disk_content.insert_str(0, &bom);
     }
 
-    if let Err(e) = crate::commands::common::fast_write(path, disk_content.as_bytes()) {
-        return err_output(&e);
-    }
-    // Byte-exact post-write check: a concurrent overwrite is reported as
-    // CONCURRENT_MODIFICATION, never a silent OK.
-    if let Err(e) = crate::commands::common::verify_written_bytes(path, disk_content.as_bytes()) {
+    let write_result =
+        crate::commands::common::fast_write(path, disk_content.as_bytes()).and_then(|()| {
+            // Byte-exact post-write check: a concurrent overwrite is reported as
+            // CONCURRENT_MODIFICATION, never a silent OK.
+            crate::commands::common::verify_written_bytes(path, disk_content.as_bytes())
+        });
+    // The write attempt may have changed the file — invalidate before the
+    // re-read below so a JSON write re-loads fresh content.
+    crate::cache::invalidate(path);
+    if let Err(e) = write_result {
         return err_output(&e);
     }
 
@@ -1003,7 +1015,7 @@ fn handle_write(file: &str, content: &str, force: bool, json: bool) -> ToolOutpu
         // Re-read for the full line listing. A write that cannot be verified
         // is a *partial* failure — report it as an error, not "Written
         // successfully" text that the isError heuristic misses.
-        match FileContent::load(path) {
+        match crate::cache::load(path) {
             Ok(fc) => {
                 let entries = visible_entries(&fc);
                 let structured = serde_json::json!({

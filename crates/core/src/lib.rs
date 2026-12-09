@@ -31,6 +31,8 @@ pub mod update;
 pub mod sha256_window;
 
 #[doc(hidden)]
+pub mod cache;
+#[doc(hidden)]
 pub mod cli;
 #[doc(hidden)]
 pub mod commands;
