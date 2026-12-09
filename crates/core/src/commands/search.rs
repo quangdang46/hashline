@@ -23,34 +23,7 @@ pub fn run<W: Write, E: Write>(
     cmd: SearchCmd,
 ) -> Result<(), HashlineError> {
     let fc = FileContent::load(&cmd.file)?;
-    let raw_lines = fc.lines();
-    let total = if fc.trailing_newline && !raw_lines.is_empty() {
-        raw_lines.len() - 1
-    } else {
-        raw_lines.len()
-    };
-
-    let matcher = Matcher::new(&cmd)?;
-    let limit = cmd.limit.unwrap_or(usize::MAX);
-    // Collect only the matches (borrowed slices + 1-byte hashes) —
-    // the header needs the count before the rows, and a capped
-    // `--limit` bounds this to O(limit).
-    let mut matches: Vec<(usize, &str, u16)> = Vec::new();
-    for line_no in 1..=total {
-        let Some(content) = raw_lines.get(line_no - 1) else {
-            break;
-        };
-        if matcher.is_match(content) {
-            matches.push((
-                line_no,
-                content,
-                short_hash_value16_indexed(content, line_no),
-            ));
-            if matches.len() >= limit {
-                break;
-            }
-        }
-    }
+    let (matches, total) = search_matches(&fc, &cmd.pattern, cmd.regex, cmd.ignore_case, cmd.limit)?;
 
     if cmd.json {
         let out = ctx.stdout();
@@ -90,6 +63,45 @@ pub fn run<W: Write, E: Write>(
     Ok(())
 }
 
+/// Pure search core shared by the CLI and the MCP `search` tool:
+/// `(matches, total_visible_lines)`. Matches are `(line_no, content,
+/// short_hash16)` borrowed from `fc` — no line is cloned, and a capped
+/// `--limit` bounds the result to O(limit).
+pub(crate) fn search_matches<'a>(
+    fc: &'a FileContent,
+    pattern: &str,
+    regex: bool,
+    ignore_case: bool,
+    limit: Option<usize>,
+) -> Result<(Vec<(usize, &'a str, u16)>, usize), HashlineError> {
+    let raw_lines = fc.lines();
+    let total = if fc.trailing_newline && !raw_lines.is_empty() {
+        raw_lines.len() - 1
+    } else {
+        raw_lines.len()
+    };
+
+    let matcher = Matcher::new(pattern, regex, ignore_case)?;
+    let limit = limit.unwrap_or(usize::MAX);
+    let mut matches: Vec<(usize, &str, u16)> = Vec::new();
+    for line_no in 1..=total {
+        let Some(content) = raw_lines.get(line_no - 1) else {
+            break;
+        };
+        if matcher.is_match(content) {
+            matches.push((
+                line_no,
+                content,
+                short_hash_value16_indexed(content, line_no),
+            ));
+            if matches.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok((matches, total))
+}
+
 enum Matcher {
     Substring { needle: String },
     SubstringCi { needle_lower: String },
@@ -97,23 +109,23 @@ enum Matcher {
 }
 
 impl Matcher {
-    fn new(cmd: &SearchCmd) -> Result<Self, HashlineError> {
-        if cmd.regex {
-            let re = regex::RegexBuilder::new(&cmd.pattern)
-                .case_insensitive(cmd.ignore_case)
+    fn new(pattern: &str, regex: bool, ignore_case: bool) -> Result<Self, HashlineError> {
+        if regex {
+            let re = regex::RegexBuilder::new(pattern)
+                .case_insensitive(ignore_case)
                 .build()
                 .map_err(|e| HashlineError::InvalidPattern {
-                    pattern: cmd.pattern.clone(),
+                    pattern: pattern.to_string(),
                     message: e.to_string(),
                 })?;
             Ok(Matcher::Regex(re))
-        } else if cmd.ignore_case {
+        } else if ignore_case {
             Ok(Matcher::SubstringCi {
-                needle_lower: cmd.pattern.to_lowercase(),
+                needle_lower: pattern.to_lowercase(),
             })
         } else {
             Ok(Matcher::Substring {
-                needle: cmd.pattern.clone(),
+                needle: pattern.to_string(),
             })
         }
     }
