@@ -39,7 +39,7 @@ use crate::context::{CommandContext, OutputMode};
 use crate::document::FileContent;
 use crate::error::HashlineError;
 use crate::hash::{
-    AnchorHash, format_short_hash, short_hash_value16_indexed, short_hash_value_indexed,
+    AnchorHash, format_short_hash, short_hash_value_indexed, short_hash_value16_indexed,
 };
 use crate::types::{Anchor, ChangeSet, ChangedLine, Cursor, Edit, InsertMode};
 
