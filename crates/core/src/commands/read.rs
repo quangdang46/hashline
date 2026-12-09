@@ -154,7 +154,13 @@ mod tests {
     use super::parse_read_window;
     use crate::context::{CommandContext, OutputMode};
 
-    fn run_read(content: &str, range: Option<&str>, offset: Option<usize>, limit: Option<usize>, json: bool) -> String {
+    fn run_read(
+        content: &str,
+        range: Option<&str>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+        json: bool,
+    ) -> String {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
         std::fs::write(&path, content).unwrap();
