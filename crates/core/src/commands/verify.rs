@@ -210,23 +210,18 @@ mod tests {
     #[test]
     fn v2_anchor_verifies_and_reports_4_hex_actual() {
         let h2 = hh16("beta", 2);
-        let (out, ok) = verify(
-            "alpha\nbeta\ngamma\n",
-            &[&format!("2:{h2}")],
-            false,
-        );
+        let (out, ok) = verify("alpha\nbeta\ngamma\n", &[&format!("2:{h2}")], false);
         assert!(ok, "{out}");
         assert!(out.contains(&format!("2:{h2} OK")), "{out}");
         let wrong = crate::hash::format_short_hash16(
             crate::hash::short_hash_value16_indexed("beta", 2) ^ 0x5555,
         );
-        let (out, ok) = verify(
-            "alpha\nbeta\ngamma\n",
-            &[&format!("2:{wrong}")],
-            false,
-        );
+        let (out, ok) = verify("alpha\nbeta\ngamma\n", &[&format!("2:{wrong}")], false);
         assert!(!ok, "{out}");
-        assert!(out.contains(&format!("2:{wrong} STALE actual={h2}")), "{out}");
+        assert!(
+            out.contains(&format!("2:{wrong} STALE actual={h2}")),
+            "{out}"
+        );
     }
 
     #[test]
