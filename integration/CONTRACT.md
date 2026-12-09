@@ -101,8 +101,9 @@ OK <path>#<4hex> edits=<n> changed=<n>
 ```
 Opt-in fresh anchors (issue #119) — `--emit-anchors`, `HASHLINE_RETURN_ANCHORS=1`,
 or MCP `return_updated_anchors: true` appends the full `read`-compatible listing
-after the summary (compact) or an `updated_anchors: [{line, hash, text}]` array
-(`--json`), so follow-up edits reuse anchors without an extra `read`:
+after the summary (compact) or an `updated_anchors: [{n, hash, content}]` array
+(`--json`), so follow-up edits reuse anchors without an extra `read`. The MCP
+`patch` tool returns that listing by default; the CLI flag stays opt-in:
 ```text
 OK <path>#<4hex> edits=<n> changed=<n>
 ~<line>:<hhhh>|content      # modified (as above)
@@ -111,6 +112,7 @@ N:hhhh|content              # every line, fresh anchors
 ...
 ```
 `write`: `OK <path>#<hash> lines=<n>`. `remove`: `OK <path>`. `rename`: `OK <src>><dst>`.
+`patch --json` `changed` rows are `{type, n, hash, content}` (`deleted` rows are `{type, n}`) — the line-number key is `n` everywhere in JSON output, matching `read`/`search`/`verify`/`updated_anchors`.
 `find-block`: `OK file=<p> lang=<l> lines=<n>` + block lines. Use `--verbose` for the old full-file dumps.
 Errors (stderr, exit 1):
 ```text
@@ -156,12 +158,16 @@ Prints a unified-diff-like snippet to stdout (`@@ -- ++ @@` + `-old`/`+new` line
 
 ---
 
-## 3. `write` / `remove` / `rename` / `find-block`
+## 3. `write` / `remove` / `rename` / `find-block` / `search` / `verify` / `stats`
 
 - `write <file> <content> [--force] [--json]` → JSON `{path, hash, lines:[...]}`.
 - `remove <file> [--json]` → removes file.
 - `rename <src> <dst> [--json]` → moves file.
 - `find-block <file> <anchor> [--json]` → JSON `{file, line_count, language, block_lines:[{n,hash,content}]}`.
+- `search <file> <pattern> [--regex] [--ignore-case] [--limit N] [--json]` → text `OK file=<p> matches=<n> file_lines=<t>` + `N:hhhh|content` rows; JSON `{file, hash, match_count, matches:[{n,hash,content}]}`.
+- `verify <file> N:hhhh ... [--json]` → text `OK file=<p> checked=<n> ok=<n> stale=<n> missing=<n>` + one `N:hhhh OK|STALE actual=zzzz|MISSING` row per anchor; JSON `{file, hash, checked, ok, stale, missing, results:[{n,hash,status,actual}]}`. Prints the full report, then fails with `STALE_ANCHOR` (first stale) or `HASH_NOT_FOUND` (first missing).
+- `stats <file> [--json]` → text `OK <path>#<hash> lines=<n> bytes=<b> newline=lf|crlf|cr bom=yes|no trailing_newline=yes|no`; JSON `{file, hash, line_count, bytes, newline, bom, trailing_newline}`. No per-line hashing.
+- MCP exposes all of the above as tools (`read`, `patch`, `write`, `find_block`, `search`, `verify`, `remove_file`, `rename_file`). The MCP `patch` tool returns the full fresh anchor listing by default (pass `return_updated_anchors: false` to opt out; dry-run never returns it).
 
 ---
 

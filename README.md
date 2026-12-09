@@ -83,7 +83,7 @@ AI coding agents (`str_replace`, `sed`, bespoke edit LLM tools) routinely botch 
 | **Block-aware ops** | `SWAP.BLK` / `DEL.BLK` / `INS.BLK.POST` / `INS.BLK.PRE` for brace-delimited, indent-based, and Ruby `def…end` blocks (heuristic, best-effort) |
 | **Crash-safe writes** | `--safe` = atomic temp file + fsync (default is a fast direct write) |
 | **Multi-op patches** | Several SWAP/DEL/INS in one pass via stdin pipe |
-| **MCP server** | 6-tool stdio MCP for Claude Code, Codex, Cursor, and friends |
+| **MCP server** | 8-tool stdio MCP for Claude Code, Codex, Cursor, and friends |
 | **Daemon mode** | Background JSON-RPC over Unix socket or HTTP |
 | **Dry-run preview** | `--dry-run` shows diff before applying |
 
@@ -97,7 +97,7 @@ AI coding agents (`str_replace`, `sed`, bespoke edit LLM tools) routinely botch 
 | **Crash-safe writes** | ✅ `--safe` opt-in (temp file + fsync); default is direct write | ✅ Temp file + rename | ❌ In-place (torn writes possible) |
 | **Multi-op batches** | ✅ stdin `*** Begin Patch` | ❌ One replacement per call | ✅ `-e` flag chaining |
 | **Dry-run preview** | ✅ `--dry-run` with diff | ❌ Not supported | ❌ Not supported |
-| **MCP server** | ✅ `hashline mcp` (6 tools) | N/A | N/A |
+| **MCP server** | ✅ `hashline mcp` (8 tools) | N/A | N/A |
 | **Setup** | Single Rust binary ~280 µs anchor resolution | Built into agent | POSIX standard | |
 
 ---
@@ -271,7 +271,7 @@ EOF
 | `rename` | Rename (move) a file (`--force` overwrites destination) | |
 | `guide` | Interactive user guide — always matches your binary | built-in |
 | `serve` | daemon over Unix socket or HTTP | `hashline guide` → _Daemon Mode_ |
-| `mcp` | MCP stdio server (6 tools) | `hashline guide` → _MCP Mode_ |
+| `mcp` | MCP stdio server (8 tools) | `hashline guide` → _MCP Mode_ |
 | `update` | Self-update the binary from GitHub Releases (SHA-256 verified) | `hashline update --check` |
 
 ---
@@ -357,7 +357,7 @@ INS.POST 2:
 
 ## FAQ
 
-**Does `hashline` work with Claude Code's built-in tools?** Yes — `hashline mcp` exposes a stdio MCP server with 6 tools (`read`, `patch`, `write`, `find_block`, `remove_file`, `rename_file`) that any MCP-capable agent can call. The install script auto-configures it.
+**Does `hashline` work with Claude Code's built-in tools?** Yes — `hashline mcp` exposes a stdio MCP server with 8 tools (`read`, `patch`, `write`, `find_block`, `search`, `verify`, `remove_file`, `rename_file`) that any MCP-capable agent can call. The install script auto-configures it.
 
 **Can I use `hashline` as a daemon?** Yes — `hashline serve` runs a background daemon that accepts JSON-RPC over Unix socket (default: `~/.hashline/daemon.sock`) or HTTP (`--http 17300`). Set `HASHLINE_URL` to route CLI calls through it.
 

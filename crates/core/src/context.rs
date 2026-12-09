@@ -63,6 +63,7 @@ pub fn output_mode_for(command: &Commands) -> OutputMode {
         Commands::Read(cmd) => flag_mode(cmd.json, false),
         Commands::Search(cmd) => flag_mode(cmd.json, false),
         Commands::Verify(cmd) => flag_mode(cmd.json, false),
+        Commands::Stats(cmd) => flag_mode(cmd.json, false),
         Commands::Patch(cmd) => flag_mode(cmd.json, cmd.verbose),
         Commands::Write(cmd) => flag_mode(cmd.json, cmd.verbose),
         Commands::FindBlock(cmd) => flag_mode(cmd.json, cmd.verbose),
@@ -80,6 +81,7 @@ pub fn json_pretty_for(command: &Commands) -> bool {
         Commands::Read(_)
         | Commands::Search(_)
         | Commands::Verify(_)
+        | Commands::Stats(_)
         | Commands::Patch(_)
         | Commands::Write(_) => false,
         Commands::FindBlock(cmd) => cmd.pretty,

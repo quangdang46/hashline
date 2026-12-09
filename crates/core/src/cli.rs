@@ -20,6 +20,7 @@ pub enum Commands {
     Read(ReadCmd),
     Search(SearchCmd),
     Verify(VerifyCmd),
+    Stats(StatsCmd),
     Patch(PatchCmd),
     Write(WriteCmd),
     FindBlock(FindBlockCmd),
@@ -77,6 +78,14 @@ pub struct SearchCmd {
 pub struct VerifyCmd {
     pub file: PathBuf,
     pub anchors: Vec<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "Report cheap file facts (line count, bytes, newline style)")]
+pub struct StatsCmd {
+    pub file: PathBuf,
     #[arg(long)]
     pub json: bool,
 }

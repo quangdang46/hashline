@@ -341,7 +341,7 @@ fn render_patch_output<W: Write, E: Write>(
                 .map(|l| {
                     serde_json::json!({
                         "type": "modified",
-                        "line": l.line,
+                        "n": l.line,
                         "hash": l.hash,
                         "content": l.content,
                     })
@@ -349,7 +349,7 @@ fn render_patch_output<W: Write, E: Write>(
                 .chain(changeset.inserted.iter().map(|l| {
                     serde_json::json!({
                         "type": "inserted",
-                        "line": l.line,
+                        "n": l.line,
                         "hash": l.hash,
                         "content": l.content,
                     })
@@ -357,7 +357,7 @@ fn render_patch_output<W: Write, E: Write>(
                 .chain(changeset.deleted.iter().map(|&n| {
                     serde_json::json!({
                         "type": "deleted",
-                        "line": n,
+                        "n": n,
                     })
                 }))
                 .collect();
