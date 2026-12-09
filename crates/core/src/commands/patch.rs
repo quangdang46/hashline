@@ -425,6 +425,8 @@ fn render_patch_output<W: Write, E: Write>(
             }
         }
     }
+
+    Ok(())
 }
 
 /// True when `HASHLINE_RETURN_ANCHORS` is set to a truthy value
