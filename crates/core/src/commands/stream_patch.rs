@@ -263,7 +263,7 @@ fn classify_stream_op(edits: &[Edit]) -> Option<StreamOp> {
     };
     if inserts
         .iter()
-        .any(|ins| !matches!(ins, Edit::Insert { cursor: c, .. } if **c == cursor))
+        .any(|ins| !matches!(ins, Edit::Insert { cursor: c, .. } if *c == cursor))
     {
         return None;
     }
