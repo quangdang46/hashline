@@ -44,9 +44,9 @@ pub fn run<W: Write, E: Write>(
         write!(out, ",\"line_count\":{}", line_count)?;
         write!(out, ",\"newline\":")?;
         serde_json::to_writer(&mut *out, newline)?;
-        write!(
+        writeln!(
             out,
-            ",\"trailing_newline\":{}}}\n",
+            ",\"trailing_newline\":{}}}",
             if trailing_newline { "true" } else { "false" }
         )?;
     } else {
