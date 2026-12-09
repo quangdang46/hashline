@@ -5,6 +5,64 @@ use xxhash_rust::xxh32::xxh32;
 
 pub type ShortHash = u8;
 
+/// 16-bit short hash (anchor v2): the LOW 16 bits of the same xxh32.
+/// A v2 hash's low byte IS the v1 hash, so v1 anchors keep matching
+/// exactly the lines they matched before, and v2 anchors are a strict
+/// refinement (1/65536 collision per pair instead of 1/256).
+pub type ShortHash16 = u16;
+
+/// A line-content anchor hash in either wire format: the legacy 8-bit
+/// form (`N:hh`, 2 hex) or the v2 16-bit form (`N:hhhh`, 4 hex).
+/// `matches` compares at the anchor's own width, so a v1 anchor still
+/// matches any line whose low byte agrees (old behavior), while a v2
+/// anchor requires the full 16 bits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct AnchorHash {
+    pub value: u16,
+    /// 8 (v1) or 16 (v2).
+    pub bits: u8,
+}
+
+impl AnchorHash {
+    pub fn v1(value: u8) -> Self {
+        Self {
+            value: value as u16,
+            bits: 8,
+        }
+    }
+
+    pub fn v2(value: u16) -> Self {
+        Self { value, bits: 16 }
+    }
+
+    pub fn matches(&self, actual16: u16) -> bool {
+        if self.bits == 16 {
+            actual16 == self.value
+        } else {
+            (actual16 as u8) as u16 == self.value
+        }
+    }
+
+    /// Render the anchor itself (`hh` for v1, `hhhh` for v2).
+    pub fn render(&self) -> String {
+        if self.bits == 16 {
+            format_short_hash16(self.value)
+        } else {
+            format_short_hash(self.value as u8)
+        }
+    }
+
+    /// Render an actual line hash at this anchor's width, for stale-anchor
+    /// errors (a v1 anchor reports the 2-hex actual, a v2 anchor the 4-hex).
+    pub fn render_actual(&self, actual16: u16) -> String {
+        if self.bits == 16 {
+            format_short_hash16(actual16)
+        } else {
+            format_short_hash(actual16 as u8)
+        }
+    }
+}
+
 pub fn full_hash(line: &str) -> u32 {
     // Strip trailing whitespace (including CR) before hashing.
     //
@@ -39,6 +97,10 @@ pub fn short_hash(line: &str) -> String {
 
 pub fn short_hash_value(line: &str) -> ShortHash {
     short_from_full(full_hash(line))
+}
+
+pub fn short_hash_value16(line: &str) -> ShortHash16 {
+    short_from_full16(full_hash(line))
 }
 
 /// True when a line has no letters or digits — only punctuation/symbols/
@@ -76,6 +138,18 @@ pub fn short_hash_value_indexed(line: &str, line_no: usize) -> ShortHash {
     }
 }
 
+/// 16-bit counterpart of [`short_hash_value_indexed`]: same xxh32, same
+/// position seed for symbol-only lines, low 16 bits instead of low 8.
+/// The low byte of the result is exactly the 8-bit value.
+pub fn short_hash_value16_indexed(line: &str, line_no: usize) -> ShortHash16 {
+    if is_symbol_only(line) {
+        let full = xxh32(line.trim_end().as_bytes(), line_no as u32);
+        short_from_full16(full)
+    } else {
+        short_hash_value16(line)
+    }
+}
+
 /// Residual risk, documented honestly (bd-anchor-integrity-batch-nuzn):
 /// anchor hashes are the LOW BYTE of the xxh32 — only 8 bits. Two *different*
 /// lines collide with probability ~1/256, so in a few hundred lines some
@@ -84,11 +158,16 @@ pub fn short_hash_value_indexed(line: &str, line_no: usize) -> ShortHash {
 /// The qualified `N:hh` form plus the ±3-line fuzzy-relocation radius keeps
 /// the practical risk low, but it is NOT zero — this is an inherent property
 /// of the 2-hex anchor format, which is kept for wire compatibility with
-/// upstream hashline / existing agent workflows. Do not "fix" this by
-/// silently widening the emitted format; any change must be a deliberate,
-/// versioned format decision.
+/// upstream hashline / existing agent workflows. Anchor v2 (16-bit,
+/// `N:hhhh`) is the deliberate, versioned format decision this comment
+/// asked for: the parser accepts both widths, and the 2-hex form stays
+/// accepted indefinitely (dual format).
 pub fn short_from_full(full: u32) -> ShortHash {
     (full & 0xff) as ShortHash
+}
+
+pub fn short_from_full16(full: u32) -> ShortHash16 {
+    (full & 0xffff) as ShortHash16
 }
 
 pub fn format_short_hash(short: ShortHash) -> String {
@@ -111,6 +190,23 @@ pub fn write_short_hash_bytes(buf: &mut [u8; 2], short: ShortHash) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     buf[0] = HEX[(short >> 4) as usize];
     buf[1] = HEX[(short & 0x0f) as usize];
+}
+
+pub fn format_short_hash16(short: ShortHash16) -> String {
+    let mut buf = [0u8; 4];
+    write_short_hash16_bytes(&mut buf, short);
+    // SAFETY: write_short_hash16_bytes writes only ASCII hex digits.
+    unsafe { String::from_utf8_unchecked(buf.to_vec()) }
+}
+
+/// Write the 4-character lowercase hex representation of a 16-bit hash.
+#[inline]
+pub fn write_short_hash16_bytes(buf: &mut [u8; 4], short: ShortHash16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    buf[0] = HEX[((short >> 12) & 0x0f) as usize];
+    buf[1] = HEX[((short >> 8) & 0x0f) as usize];
+    buf[2] = HEX[((short >> 4) & 0x0f) as usize];
+    buf[3] = HEX[(short & 0x0f) as usize];
 }
 
 /// Compute a 4-hex-char file-level content hash over `text` using xxh3-64.
