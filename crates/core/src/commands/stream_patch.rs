@@ -9,36 +9,52 @@
 //! passes, not the write itself.
 //!
 //! This module streams the common case instead: a batch of simple
-//! operations (1-for-1 `SWAP`s, contiguous `DEL` ranges, `INS` at one
-//! anchor each) — plus block operations (`SWAP.BLK` / `DEL.BLK` /
-//! `INS.BLK.*`) whose span resolves unambiguously — on a large LF file
-//! is copied line-by-line from the loaded text straight into an atomic
-//! temp file in a single pass, hashing only the anchor line(s) it
-//! validates and the replacement/inserted lines it emits. The result
-//! file hash is accumulated incrementally with a streaming xxh3 and
-//! verified by re-hashing the written file — no whole-file `String` is
-//! ever materialised. All targets refer to the pre-edit file, so ops are
+//! operations — `SWAP`s (any length: the replacement may grow or shrink
+//! the file), contiguous `DEL` ranges, `INS` at one anchor each, even
+//! inserts anchored inside a swapped/deleted range — plus block
+//! operations (`SWAP.BLK` / `DEL.BLK` / `INS.BLK.*`) whose span
+//! resolves unambiguously — on a large file is copied line-by-line from
+//! the loaded text straight into an atomic temp file in a single pass,
+//! hashing only the anchor line(s) it validates and the
+//! replacement/inserted lines it emits. The result file hash is
+//! accumulated incrementally with a streaming xxh3 and verified by
+//! re-hashing the written file — no whole-file `String` is ever
+//! materialised. All targets refer to the pre-edit file, so ops are
 //! sorted into file order first and applied at their original lines.
+//!
+//! Inserts follow the normal path's gap model: gap `g` sits after
+//! original line `g`, every insert lands in its gap in patch order, and
+//! a `SWAP`'s replacement occupies the content slot of its first
+//! removed line — so `INS.PRE N` lands before a `SWAP N` replacement,
+//! `INS.POST N` after it, and an insert anchored inside a range lands
+//! right after the replacement (or at the deletion point for a pure
+//! delete), ordered by gap then patch order within a gap.
 //!
 //! Eligibility is deliberately narrow and every doubt falls back to the
 //! normal path (`None`): `CUT`/`PUT`, block ops whose span cannot be
 //! resolved (or that overlap another op's span, or that an insert
-//! anchors inside of), overlapping ranges, inserts anchored inside a
-//! swapped/deleted range, CRLF/CR/BOM/mixed endings, small files,
-//! dry-run, `--verbose` (which dumps the full file),
-//! `--emit-anchors` (which needs a full-file anchor listing), and any
-//! anchor hash that does not match exactly at the stated line (the
-//! normal path owns fuzzy relocation and stale-anchor errors). A
-//! fast-path write is always atomic (temp file + fsync + rename), even
-//! when `--safe` was not passed — strictly safer than the direct
-//! truncate+write the normal path uses by default, and the rename
-//! itself is O(1).
+//! anchors inside of), overlapping ranges, a `DEL.BLK` whose trailing
+//! blank is covered by another op's range, small files (below
+//! `STREAM_PATCH_MIN_LINES` visible lines — the floor is a pure
+//! performance heuristic: on a tiny file the fast path's fixed costs
+//! outrun the clone it saves), and any anchor hash that does not match
+//! exactly at the stated line (the normal path owns fuzzy relocation
+//! and stale-anchor errors). Everything else streams — including
+//! CRLF/CR/BOM/mixed endings (the writer emits the file's dominant
+//! ending and re-attaches the BOM; the reported hash is over the
+//! normalized text, exactly like a fresh `read`), dry-run (streamed
+//! into a buffer and diffed, nothing written), `--verbose` (the
+//! renderer re-loads the just-written file for the dump), and
+//! `--emit-anchors` (the writer collects the fresh anchor listing as
+//! it emits). A fast-path write is always atomic (temp file + fsync +
+//! rename), even when `--safe` was not passed — strictly safer than
+//! the direct truncate+write the normal path uses by default, and the
+//! rename itself is O(1).
 //!
 //! Block ops are lowered to the same `StreamOp`s as line ops once their
 //! span is known: a `SWAP.BLK` becomes a range replacement (any number
-//! of payload lines — unlike a line `SWAP`, which the classifier still
-//! requires to be 1-for-1), a `DEL.BLK` a range delete that also
-//! consumes the trailing blank line exactly like the normal path, and
+//! of payload lines), a `DEL.BLK` a range delete that also consumes the
+//! trailing blank line exactly like the normal path, and
 //! `INS.BLK.POST`/`INS.BLK.PRE` inserts after/before the span. The
 //! span is resolved with the canonical `builtin_resolver` on the
 //! pre-edit snapshot, the block anchor's hash is verified at its line
@@ -47,7 +63,10 @@
 //! resolution needs owned `LineEntry`s, so block patches pay one extra
 //! O(file) clone pass (`lines_without_hashes`, no hashing) — only when
 //! block ops are present; the whole-file hash pass and the join are
-//! still avoided.
+//! still avoided. Line `SWAP`s get the same boundary-echo repair the
+//! normal path applies, via the lines-based variants in `apply`, which
+//! share one core with the entries-based ones, so the decision is
+//! identical by construction.
 //!
 //! Cancellation and progress (issue #133): the streaming write loop
 //! checks for a client cancellation every 4096 lines (see
@@ -60,16 +79,18 @@
 //! between them form one segment, and inside a segment deleted lines
 //! pair with inserted lines front-to-front (a delete run immediately
 //! followed by an insert run is a rewrite, so those lines report as
-//! `modified`). One documented divergence remains, shared with the
-//! single-op path: when inserted content is byte-identical to a nearby
-//! deleted line, the normal path's LCS diff may align them as equal
-//! and report fewer changes, while this path reports the delete +
-//! insert it was asked for. The file bytes are identical either way.
-//! Block swaps hit this more often than line swaps — a replacement
-//! function usually restates the `fn … {` header and the `}` closer,
-//! which the LCS aligns as unchanged while this path pairs them
-//! front-to-front as `modified` — so block-swap changesets are pinned
-//! to the segment model here, not to the LCS rows.
+//! `modified`). The per-category cap (`MAX_REPORTED_CHANGES`, 1000)
+//! matches the normal path's, including the truncation warning. One
+//! documented divergence remains, shared with the single-op path: when
+//! inserted content is byte-identical to a nearby deleted line, the
+//! normal path's LCS diff may align them as equal and report fewer
+//! changes, while this path reports the delete + insert it was asked
+//! for. The file bytes are identical either way. Block swaps hit this
+//! more often than line swaps — a replacement function usually restates
+//! the `fn … {` header and the `}` closer, which the LCS aligns as
+//! unchanged while this path pairs them front-to-front as `modified` —
+//! so block-swap changesets are pinned to the segment model here, not
+//! to the LCS rows.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -78,6 +99,7 @@ use std::path::Path;
 
 use xxhash_rust::xxh3::Xxh3;
 
+use crate::apply::{detect_boundary_issues_lines, repair_boundary_echo_lines};
 use crate::cli::PatchCmd;
 use crate::context::{CommandContext, OutputMode};
 use crate::document::{FileContent, LineEntry};
@@ -153,17 +175,28 @@ impl StreamOp {
         }
     }
 
-    /// Sort key: (target line, phase). At one line, inserts before the
-    /// line come first, then the range op starting there, then inserts
-    /// after it; `BOF` sorts first, `EOF` last. Ops are sorted by this
-    /// key before streaming, so the patch may list them in any order.
-    fn sort_key(&self) -> (usize, u8) {
+    /// Sort key: (gap, phase). Gap `g` sits after original line `g`
+    /// (gap 0 is the start of the file, gap `total` the end). Inserts
+    /// sort by their gap with phase 0, so inserts sharing a gap keep
+    /// patch order (Rust's sort is stable) — exactly the normal path's
+    /// rebuild, which appends each gap's payloads in patch order. A
+    /// range op starting at line `s` sorts at gap `s - 1` with phase 1,
+    /// after the inserts that land before it and before the inserts
+    /// that land inside or after it. `BOF` is gap 0, `EOF` gap `total`.
+    /// Ops are sorted by this key before streaming, so the patch may
+    /// list them in any order — every target refers to the pre-edit
+    /// file, and the gap model is exactly the normal path's rebuild
+    /// order. (`saturating_sub` only guards the pre-validation sort:
+    /// a 0 line is rejected by `op_in_range` before anything streams.)
+    fn sort_key(&self, total: usize) -> (usize, u8) {
         match self {
-            StreamOp::Swap { start, .. } | StreamOp::Delete { start, .. } => (*start, 1),
-            StreamOp::InsertAfter { line, .. } => (*line, 2),
-            StreamOp::InsertBefore { line, .. } => (*line, 0),
+            StreamOp::Swap { start, .. } | StreamOp::Delete { start, .. } => {
+                (start.saturating_sub(1), 1)
+            }
+            StreamOp::InsertAfter { line, .. } => (*line, 0),
+            StreamOp::InsertBefore { line, .. } => (line.saturating_sub(1), 0),
             StreamOp::InsertBof { .. } => (0, 0),
-            StreamOp::InsertEof { .. } => (usize::MAX, 0),
+            StreamOp::InsertEof { .. } => (total, 0),
         }
     }
 
@@ -428,17 +461,23 @@ fn classify_block_group(
 /// `None` to fall back to the normal path. Edits are grouped by
 /// patch-text line number (one high-level operation per line), each
 /// group classified on its own, then the ops are sorted into file
-/// order — the patch may list them in any order, since every target
-/// refers to the pre-edit file. Block groups resolve their span first
-/// (see [`resolve_block_spans`]); overlapping ranges, and inserts
-/// anchored inside a swapped/deleted range, are rejected: the normal
-/// path owns those cases.
+/// order by gap — the patch may list them in any order, since every
+/// target refers to the pre-edit file. Block groups resolve their span
+/// first (see [`resolve_block_spans`]); overlapping ranges are
+/// rejected, and inserts anchored inside a swapped/deleted range are
+/// accepted: the gap model places them after the range's replacement
+/// (or at the deletion point), exactly like the normal path's rebuild.
+/// `lines` are the file's normalized lines (phantom trailing entry
+/// included) for boundary-echo repair of line swaps; `total` is the
+/// visible line count.
 ///
 /// Returns the ops plus any boundary-echo warnings collected while
-/// classifying block swaps. The caller emits those warnings only once
-/// the fast path is committed.
+/// classifying swaps. The caller emits those warnings only once the
+/// fast path is committed.
 fn classify_stream_ops(
     edits: &[Edit],
+    lines: &[&str],
+    total: usize,
     block: Option<&BlockCtx>,
 ) -> Option<(Vec<StreamOp>, Vec<String>)> {
     if edits.is_empty() {
@@ -468,6 +507,7 @@ fn classify_stream_ops(
         Some(ctx) => ctx.entries,
         None => &[],
     };
+    let block_spans: Vec<(usize, usize)> = spans.iter().filter_map(|s| *s).collect();
     let mut ops = Vec::with_capacity(groups.len());
     let mut warnings = Vec::new();
     for (gi, g) in groups.iter().enumerate() {
@@ -479,22 +519,31 @@ fn classify_stream_ops(
             if g.iter().any(|e| matches!(e, Edit::Block { .. })) {
                 return None;
             }
-            ops.push(classify_group(g)?);
+            let (op, mut w) = classify_group(g, lines)?;
+            // A line insert anchored inside a block span still falls
+            // back: a block swap's replacement routinely restates the
+            // span's boundary lines, so the segment model would
+            // misclassify the inside insert (as `modified` instead of
+            // `inserted`) where the normal path's LCS aligns the
+            // restated lines as unchanged. Line-range inserts stream
+            // (their changeset matches except for the documented
+            // byte-identical divergence). Block inserts (`INS.BLK.*`)
+            // are classified in the branch above and never reach here.
+            if let Some(anchor) = op.insert_anchor() {
+                if block_spans.iter().any(|(s, e)| anchor >= *s && anchor <= *e) {
+                    return None;
+                }
+            }
+            warnings.append(&mut w);
+            ops.push(op);
         }
     }
-    ops.sort_by_key(|op| op.sort_key());
+    ops.sort_by_key(|op| op.sort_key(total));
     let mut ranges: Vec<(usize, usize)> = ops.iter().filter_map(|op| op.range()).collect();
     ranges.sort_unstable();
     for w in ranges.windows(2) {
         if w[1].0 <= w[0].1 {
             return None;
-        }
-    }
-    for op in &ops {
-        if let Some(anchor) = op.insert_anchor() {
-            if ranges.iter().any(|(s, e)| anchor >= *s && anchor <= *e) {
-                return None;
-            }
         }
     }
     Some((ops, warnings))
@@ -503,11 +552,18 @@ fn classify_stream_ops(
 /// Classify one high-level operation (all edits sharing one patch-text
 /// `line_num`) into a [`StreamOp`], or `None` to fall back to the
 /// normal path. A `SWAP` lowers to replacement `Insert`s plus one
-/// `Delete` per consumed line; a `DEL` range to `Delete`s only; an
-/// `INS` to `Insert`s only — anything else (`CUT`/`PUT`) is not
-/// streamable here. Block edits never reach this function: they are
-/// classified separately by [`classify_block_group`].
-fn classify_group(edits: &[&Edit]) -> Option<StreamOp> {
+/// `Delete` per consumed line — any number of replacement lines (the
+/// writer handles range replacement for line swaps exactly as it does
+/// for block swaps); a `DEL` range to `Delete`s only; an `INS` to
+/// `Insert`s only — anything else (`CUT`/`PUT`) is not streamable
+/// here. Block edits never reach this function: they are classified
+/// separately by [`classify_block_group`].
+///
+/// Returns the op plus any boundary-echo warnings collected while
+/// classifying a `SWAP` (the normal path emits the same repair notes
+/// for line swaps). The caller emits those warnings only once the fast
+/// path is committed.
+fn classify_group(edits: &[&Edit], lines: &[&str]) -> Option<(StreamOp, Vec<String>)> {
     let mut inserts: Vec<&Edit> = Vec::new();
     let mut deletes: Vec<&Edit> = Vec::new();
     for e in edits.iter().copied() {
@@ -520,15 +576,13 @@ fn classify_group(edits: &[&Edit]) -> Option<StreamOp> {
 
     if !inserts.is_empty() && !deletes.is_empty() {
         // SWAP: replacement inserts (BeforeAnchor(start), mode
-        // Replacement, no hash) + contiguous deletes from the same line,
-        // one replacement per deleted line.
+        // Replacement, no hash) + contiguous deletes from the same line.
+        // Any replacement length: the gap model places the payload in
+        // the content slot of the first removed line.
         let start = match &deletes[0] {
             Edit::Delete { anchor, .. } => anchor.line,
             _ => unreachable!(),
         };
-        if inserts.len() != deletes.len() {
-            return None;
-        }
         let mut replacement = Vec::with_capacity(inserts.len());
         for ins in &inserts {
             let Edit::Insert {
@@ -567,13 +621,31 @@ fn classify_group(edits: &[&Edit]) -> Option<StreamOp> {
             Edit::Delete { expected_hash, .. } => *expected_hash,
             _ => unreachable!(),
         };
-        return Some(StreamOp::Swap {
-            start,
-            end: start + deletes.len() - 1,
-            expected_first,
-            expected_last,
-            replacement,
-        });
+        let end = start + deletes.len() - 1;
+        // Same boundary-echo repair the normal path's line-`SWAP` arm
+        // applies, on the same lines: the payload that lands must be
+        // byte-identical, not just close.
+        let mut warnings = Vec::new();
+        if let Some((repaired, warning)) =
+            repair_boundary_echo_lines(&replacement, start, end, lines)
+        {
+            warnings.push(warning);
+            replacement = repaired;
+        } else {
+            for issue in detect_boundary_issues_lines(&replacement, start, end, lines) {
+                warnings.push(issue);
+            }
+        }
+        return Some((
+            StreamOp::Swap {
+                start,
+                end,
+                expected_first,
+                expected_last,
+                replacement,
+            },
+            warnings,
+        ));
     }
 
     if inserts.is_empty() {
@@ -598,12 +670,15 @@ fn classify_group(edits: &[&Edit]) -> Option<StreamOp> {
             Edit::Delete { expected_hash, .. } => *expected_hash,
             _ => unreachable!(),
         };
-        return Some(StreamOp::Delete {
-            start,
-            end: start + deletes.len() - 1,
-            expected_first,
-            expected_last,
-        });
+        return Some((
+            StreamOp::Delete {
+                start,
+                end: start + deletes.len() - 1,
+                expected_first,
+                expected_last,
+            },
+            Vec::new(),
+        ));
     }
 
     // Insert-only: every insert must share one cursor.
@@ -643,20 +718,21 @@ fn classify_group(edits: &[&Edit]) -> Option<StreamOp> {
     {
         return None;
     }
-    match cursor {
-        Cursor::AfterAnchor(a) => Some(StreamOp::InsertAfter {
+    let op = match cursor {
+        Cursor::AfterAnchor(a) => StreamOp::InsertAfter {
             line: a.line,
             expected,
             texts,
-        }),
-        Cursor::BeforeAnchor(a) => Some(StreamOp::InsertBefore {
+        },
+        Cursor::BeforeAnchor(a) => StreamOp::InsertBefore {
             line: a.line,
             expected,
             texts,
-        }),
-        Cursor::Bof => Some(StreamOp::InsertBof { texts }),
-        Cursor::Eof => Some(StreamOp::InsertEof { texts }),
-    }
+        },
+        Cursor::Bof => StreamOp::InsertBof { texts },
+        Cursor::Eof => StreamOp::InsertEof { texts },
+    };
+    Some((op, Vec::new()))
 }
 
 /// True when the anchor hash(es) of `op` match exactly at the stated
@@ -707,39 +783,217 @@ fn op_in_range(op: &StreamOp, total: usize) -> bool {
     }
 }
 
-/// Streaming writer: emits lines separated by `\n`, hashing as it goes.
-/// The trailing newline is the caller's decision (see
+/// Streaming writer: emits lines separated by `separator`, hashing as
+/// it goes. Two xxh3 digests are accumulated: one over the bytes
+/// actually written (BOM + separator + trailing newline) for the
+/// on-disk verify, and one over the normalized bytes (`\n` separators,
+/// no BOM) whose digest is the reported file hash — `FileContent::hash`
+/// is computed over normalized text, so a CRLF/BOM stream reporting
+/// the written-bytes hash would disagree with a fresh `read`. For
+/// LF/no-BOM the two digests are identical. The trailing newline is
+/// the caller's decision (see
 /// [`crate::commands::patch::effective_trailing_newline`]), written
-/// after the last line, not as part of it.
-struct Emitter<'a> {
-    out: std::io::BufWriter<&'a mut std::fs::File>,
-    hasher: Xxh3,
+/// after the last line, not as part of it. When `anchors` is `Some`,
+/// one `ChangedLine` per emitted line is collected in new-file order
+/// (for `--emit-anchors`); the collection is O(file) but only paid
+/// when the caller opted in — the normal path pays the same.
+struct Emitter<'a, W: Write> {
+    out: std::io::BufWriter<W>,
+    written: Xxh3,
+    normalized: Xxh3,
+    separator: &'a str,
     first: bool,
+    new_line: usize,
+    anchors: Option<Vec<ChangedLine>>,
 }
 
-impl<'a> Emitter<'a> {
+impl<'a, W: Write> Emitter<'a, W> {
+    fn new(
+        out: W,
+        separator: &'a str,
+        bom: &'a str,
+        collect_anchors: bool,
+    ) -> std::io::Result<Self> {
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, out);
+        let mut written = Xxh3::new();
+        if !bom.is_empty() {
+            out.write_all(bom.as_bytes())?;
+            written.update(bom.as_bytes());
+        }
+        Ok(Self {
+            out,
+            written,
+            normalized: Xxh3::new(),
+            separator,
+            first: true,
+            new_line: 0,
+            anchors: if collect_anchors {
+                Some(Vec::new())
+            } else {
+                None
+            },
+        })
+    }
+
     fn emit(&mut self, content: &str) -> std::io::Result<()> {
         if !self.first {
-            self.out.write_all(b"\n")?;
-            self.hasher.update(b"\n");
+            self.out.write_all(self.separator.as_bytes())?;
+            self.written.update(self.separator.as_bytes());
+            self.normalized.update(b"\n");
         }
         self.out.write_all(content.as_bytes())?;
-        self.hasher.update(content.as_bytes());
+        self.written.update(content.as_bytes());
+        self.normalized.update(content.as_bytes());
         self.first = false;
+        self.new_line += 1;
+        if let Some(anchors) = self.anchors.as_mut() {
+            anchors.push(changed_line(self.new_line, content));
+        }
         Ok(())
     }
 
     fn finish_newline(&mut self) -> std::io::Result<()> {
-        self.out.write_all(b"\n")?;
-        self.hasher.update(b"\n");
+        self.out.write_all(self.separator.as_bytes())?;
+        self.written.update(self.separator.as_bytes());
+        self.normalized.update(b"\n");
         Ok(())
+    }
+
+    /// Flush and return `(written_digest, normalized_digest, anchors)`.
+    fn finish(mut self) -> std::io::Result<(u64, u64, Option<Vec<ChangedLine>>)> {
+        self.out.flush()?;
+        Ok((self.written.digest(), self.normalized.digest(), self.anchors))
     }
 }
 
+/// Apply `ops` (pre-sorted by gap) to `lines`, emitting the result
+/// through `em`. Inserts are drained by gap: gap `g` sits after
+/// original line `g`, so an insert anchored inside a range lands right
+/// after the range's replacement (or at the deletion point for a pure
+/// delete), ordered by gap then patch order within a gap — the normal
+/// path's rebuild order. `trailing_after` appends the final separator
+/// after the last line when the result keeps a trailing newline; it is
+/// ignored when `new_count` is 0 (an emptied file is empty, not a lone
+/// newline — `effective_trailing_newline` returns the old flag when the
+/// result is empty, so the caller must not let it through alone).
+fn emit_ops<W: Write>(
+    em: &mut Emitter<'_, W>,
+    ops: &[StreamOp],
+    lines: &[&str],
+    total: usize,
+    new_count: usize,
+    trailing_after: bool,
+) -> std::io::Result<()> {
+    let mut op_idx = 0usize;
+    let mut skip_until = 0usize; // lines below this were consumed by a range op
+    for line_no in 1..=total {
+        // Cancellation/progress checkpoint (issue #133): the write is
+        // atomic, so aborting here leaves the original file untouched
+        // — the temp file is discarded.
+        if line_no % crate::cancel::CANCEL_CHECK_LINES == 0 {
+            crate::cancel::check_cancelled().map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::Interrupted, e.to_string())
+            })?;
+            crate::cancel::emit_progress(line_no as u64, total as u64);
+        }
+        if line_no < skip_until {
+            continue;
+        }
+        // Inserts in the gap before this line (gap `line_no - 1`):
+        // `BOF` / `Before(line_no)` / `After(line_no - 1)`, in patch order.
+        while let Some(op) = ops.get(op_idx) {
+            let in_gap = match op {
+                StreamOp::InsertBof { .. } => line_no == 1,
+                StreamOp::InsertBefore { line, .. } => *line == line_no,
+                StreamOp::InsertAfter { line, .. } => *line + 1 == line_no,
+                _ => false,
+
+            };
+            if !in_gap {
+                break;
+            }
+            for text in op.inserted_texts() {
+                em.emit(text)?;
+            }
+            op_idx += 1;
+        }
+        // A range op starting here replaces or deletes the line(s).
+        if let Some(op) = ops.get(op_idx) {
+            if let Some((start, end)) = op.range() {
+                if start == line_no {
+                    if let StreamOp::Swap { replacement, .. } = op {
+                        for text in replacement {
+                            em.emit(text)?;
+                        }
+
+                    }
+                    op_idx += 1;
+                    // Inserts anchored inside the range (gaps
+                    // `start..end`): `After(start..end)` and
+                    // `Before(start + 1..=end)`. They land right after
+                    // the replacement (or at the deletion point).
+                    while let Some(op) = ops.get(op_idx) {
+                        let in_range = match op {
+                            StreamOp::InsertAfter { line, .. } => {
+                                *line >= start && *line < end
+                            }
+                            StreamOp::InsertBefore { line, .. } => {
+                                *line > start && *line <= end
+                            }
+                            _ => false,
+                        };
+                        if !in_range {
+                            break;
+                        }
+                        for text in op.inserted_texts() {
+                            em.emit(text)?;
+                        }
+                        op_idx += 1;
+                    }
+                    skip_until = end + 1;
+                    continue;
+                }
+            }
+        }
+        em.emit(lines[line_no - 1])?;
+    }
+    // Inserts in the final gap (gap `total`): `After(total)` /
+    // `Before(total + 1)` / `EOF`, in patch order.
+    while let Some(op) = ops.get(op_idx) {
+        let in_gap = match op {
+            StreamOp::InsertAfter { line, .. } => *line == total,
+            StreamOp::InsertBefore { line, .. } => *line == total + 1,
+            StreamOp::InsertEof { .. } => true,
+            _ => false,
+        };
+        if !in_gap {
+            break;
+        }
+        for text in op.inserted_texts() {
+            em.emit(text)?;
+        }
+        op_idx += 1;
+    }
+    // A final progress tick when at least one checkpoint fired, so the
+    // client sees the write complete.
+    if total >= crate::cancel::CANCEL_CHECK_LINES {
+        crate::cancel::emit_progress(total as u64, total as u64);
+    }
+    if trailing_after && new_count > 0 {
+        em.finish_newline()?;
+    }
+    Ok(())
+}
+
 /// Stream `ops` into an atomic temp file and verify the result by
-/// re-hashing what landed on disk. Returns `(file_hash, new_line_count)`.
-/// Ops are pre-sorted into file order; the single pass applies each one
-/// at its pre-edit line (`BOF` first, `EOF` last).
+/// re-hashing what landed on disk. Returns `(file_hash, new_line_count,
+/// updated_anchors)`: `file_hash` is over the normalized text (the
+/// digest the `normalized` hasher accumulated), so it agrees with a
+/// fresh `read` even for CRLF/BOM files; the on-disk verify compares
+/// the written-bytes digest instead. `updated_anchors` is the fresh
+/// anchor listing when `collect_anchors`, else empty. Ops are
+/// pre-sorted into file order; the single pass applies each one at its
+/// pre-edit line (`BOF` first, `EOF` last).
 fn stream_write(
     path: &Path,
     fc: &FileContent,
@@ -747,96 +1001,26 @@ fn stream_write(
     lines: &[&str],
     total: usize,
     trailing_after: bool,
-) -> Result<(String, usize), HashlineError> {
+    separator: &str,
+    bom: &str,
+    collect_anchors: bool,
+) -> Result<(String, usize, Vec<ChangedLine>), HashlineError> {
     let new_count = ops.iter().fold(total, |n, op| op.new_line_count(n));
     // A request cancelled before the write starts aborts without
     // touching the file (issue #133).
     crate::cancel::check_cancelled()?;
-    let digest: Cell<u64> = Cell::new(0);
-    if let Err(e) = crate::commands::common::atomic_write_with_check(
+    let written_digest: Cell<u64> = Cell::new(0);
+    let normalized_digest: Cell<u64> = Cell::new(0);
+    let anchors_cell: Cell<Option<Vec<ChangedLine>>> = Cell::new(None);
+    crate::commands::common::atomic_write_with_check(
         path,
         |file| {
-            let mut em = Emitter {
-                out: std::io::BufWriter::with_capacity(64 * 1024, file),
-                hasher: Xxh3::new(),
-                first: true,
-            };
-            let mut op_idx = 0usize;
-            let mut skip_until = 0usize; // lines below this were consumed by a range op
-            // Inserts at the start of the file.
-            while let Some(StreamOp::InsertBof { texts }) = ops.get(op_idx) {
-                for text in texts {
-                    em.emit(text)?;
-                }
-                op_idx += 1;
-            }
-            for line_no in 1..=total {
-                // Cancellation/progress checkpoint (issue #133): the
-                // write is atomic, so aborting here leaves the original
-                // file untouched — the temp file is discarded.
-                if line_no % crate::cancel::CANCEL_CHECK_LINES == 0 {
-                    crate::cancel::check_cancelled().map_err(|e| {
-                        std::io::Error::new(std::io::ErrorKind::Interrupted, e.to_string())
-                    })?;
-                    crate::cancel::emit_progress(line_no as u64, total as u64);
-                }
-                if line_no < skip_until {
-                    continue;
-                }
-                // Inserts before this line.
-                while let Some(StreamOp::InsertBefore { line, texts, .. }) = ops.get(op_idx) {
-                    if *line != line_no {
-                        break;
-                    }
-                    for text in texts {
-                        em.emit(text)?;
-                    }
-                    op_idx += 1;
-                }
-                // A range op starting here replaces or deletes the line(s).
-                if let Some(op) = ops.get(op_idx) {
-                    if let Some((start, end)) = op.range() {
-                        if start == line_no {
-                            if let StreamOp::Swap { replacement, .. } = op {
-                                for text in replacement {
-                                    em.emit(text)?;
-                                }
-                            }
-                            skip_until = end + 1;
-                            op_idx += 1;
-                            continue;
-                        }
-                    }
-                }
-                em.emit(lines[line_no - 1])?;
-                // Inserts after this line.
-                while let Some(StreamOp::InsertAfter { line, texts, .. }) = ops.get(op_idx) {
-                    if *line != line_no {
-                        break;
-                    }
-                    for text in texts {
-                        em.emit(text)?;
-                    }
-                    op_idx += 1;
-                }
-            }
-            // Inserts at the end of the file.
-            while let Some(StreamOp::InsertEof { texts }) = ops.get(op_idx) {
-                for text in texts {
-                    em.emit(text)?;
-                }
-                op_idx += 1;
-            }
-            if trailing_after && new_count > 0 {
-                em.finish_newline()?;
-            }
-            // A final progress tick when at least one checkpoint fired,
-            // so the client sees the write complete.
-            if total >= crate::cancel::CANCEL_CHECK_LINES {
-                crate::cancel::emit_progress(total as u64, total as u64);
-            }
-            em.out.flush()?;
-            digest.set(em.hasher.digest());
+            let mut em = Emitter::new(file, separator, bom, collect_anchors)?;
+            emit_ops(&mut em, ops, lines, total, new_count, trailing_after)?;
+            let (written, normalized, anchors) = em.finish()?;
+            written_digest.set(written);
+            normalized_digest.set(normalized);
+            anchors_cell.set(anchors);
             Ok(())
         },
         || crate::commands::patch::reject_if_source_drifted(path, fc),
@@ -848,9 +1032,15 @@ fn stream_write(
         }
         return Err(e);
     }
-    let written = digest.get();
+    let written = written_digest.get();
+    let normalized = normalized_digest.get();
+
     verify_streamed_hash(path, written)?;
-    Ok((format!("{:04x}", (written >> 48) as u16), new_count))
+    Ok((
+        format!("{:04x}", (normalized >> 48) as u16),
+        new_count,
+        anchors_cell.take().unwrap_or_default(),
+    ))
 }
 
 /// Re-hash the file on disk and compare with the digest accumulated
@@ -893,7 +1083,13 @@ fn collect_op<'a>(op: &'a StreamOp, deleted: &mut Vec<usize>, inserted: &mut Vec
     inserted.extend(op.inserted_texts());
 }
 
-fn changeset_for(ops: &[StreamOp], file_hash: String, new_count: usize, total: usize) -> ChangeSet {
+fn changeset_for(
+    ops: &[StreamOp],
+    file_hash: String,
+    new_count: usize,
+    total: usize,
+    updated_anchors: Vec<ChangedLine>,
+) -> ChangeSet {
     // Group ops into segments: maximal runs with no untouched original
     // line between them. Inside a segment the diff the normal path
     // computes pairs deleted lines with inserted lines front-to-front
@@ -902,9 +1098,9 @@ fn changeset_for(ops: &[StreamOp], file_hash: String, new_count: usize, total: u
     // and insert separately — otherwise `DEL 10..12` + `INS.PRE 13`
     // would report deleted [10, 11, 12] + inserted, where the normal
     // path reports modified + deleted [12].
-    let mut modified = Vec::new();
-    let mut inserted = Vec::new();
-    let mut deleted = Vec::new();
+    let mut modified_raw: Vec<(usize, &str)> = Vec::new();
+    let mut inserted_raw: Vec<(usize, &str)> = Vec::new();
+    let mut deleted: Vec<usize> = Vec::new();
     let mut delta: isize = 0; // new - old line count from earlier segments
     let mut i = 0usize;
     while i < ops.len() {
@@ -922,11 +1118,10 @@ fn changeset_for(ops: &[StreamOp], file_hash: String, new_count: usize, total: u
         let seg_post_start = (seg_pre_start as isize + delta) as usize;
         let paired = seg_deleted.len().min(seg_inserted.len());
         for (k, text) in seg_inserted.iter().enumerate() {
-            let row = changed_line(seg_post_start + k, text);
             if k < paired {
-                modified.push(row);
+                modified_raw.push((seg_post_start + k, text));
             } else {
-                inserted.push(row);
+                inserted_raw.push((seg_post_start + k, text));
             }
         }
         let deleted_len = seg_deleted.len();
@@ -935,15 +1130,90 @@ fn changeset_for(ops: &[StreamOp], file_hash: String, new_count: usize, total: u
         delta += inserted_len as isize - deleted_len as isize;
         i = j;
     }
+
+    // Bound the reported change list, exactly like the normal path's
+    // `compute_changeset`: a wholesale rewrite can produce tens of
+    // thousands of entries — a token flood for agent consumers. Cap
+    // each category and say so; the file itself is still written
+    // correctly, and `updated_anchors` (opt-in) always carries the full
+    // listing. Materialize `ChangedLine`s only for the capped survivors
+    // so a wholesale rewrite does not pay O(changed lines) hashing and
+    // cloning for rows the cap discards.
+    const MAX_REPORTED_CHANGES: usize = 1000;
+    let mut omitted = 0usize;
+    for vec in [&mut modified_raw, &mut inserted_raw] {
+        if vec.len() > MAX_REPORTED_CHANGES {
+            omitted += vec.len() - MAX_REPORTED_CHANGES;
+            vec.truncate(MAX_REPORTED_CHANGES);
+        }
+    }
+    if deleted.len() > MAX_REPORTED_CHANGES {
+        omitted += deleted.len() - MAX_REPORTED_CHANGES;
+        deleted.truncate(MAX_REPORTED_CHANGES);
+    }
+    if omitted > 0 {
+        crate::commands::patch::emit_apply_warning(&format!(
+            "changeset truncated: {omitted} changed lines not shown \
+             (showing first {MAX_REPORTED_CHANGES} per category)"
+        ));
+    }
+    let materialize = |rows: Vec<(usize, &str)>| -> Vec<ChangedLine> {
+        rows.into_iter()
+            .map(|(line, content)| changed_line(line, content))
+            .collect()
+    };
     ChangeSet {
         edits_applied: ops.len(),
-        modified,
-        inserted,
+        modified: materialize(modified_raw),
+        inserted: materialize(inserted_raw),
         deleted,
         file_hash,
         line_count: new_count,
-        updated_anchors: Vec::new(),
+        updated_anchors,
     }
+}
+
+/// Classify `edits` against the pre-edit `lines` and validate every
+/// op's range and anchor hashes, or `None` to fall back to the normal
+/// path. Shared by the write and dry-run fast paths. On success the
+/// collected boundary-echo warnings (and the mixed-endings warning,
+/// when the file has them) are emitted — only now that the fast path
+/// is committed, so a fallback never double-reports when the normal
+/// path re-applies the patch.
+fn classify_and_validate(
+    edits: &[Edit],
+    fc: &FileContent,
+    lines: &[&str],
+    total: usize,
+    path: &Path,
+) -> Option<Vec<StreamOp>> {
+    // Block ops resolve their span against owned `LineEntry`s; build
+    // them only when the patch carries block edits, so simple patches
+    // pay no clone at all.
+    let block_entries: Option<Vec<LineEntry>> = if crate::block::has_block_edit(edits) {
+        Some(fc.lines_without_hashes())
+    } else {
+        None
+    };
+    let block_ctx = block_entries.as_ref().map(|entries| BlockCtx {
+        entries,
+        lines,
+        total,
+        path,
+    });
+    let (ops, warnings) = classify_stream_ops(edits, lines, total, block_ctx.as_ref())?;
+    for op in &ops {
+        if !op_in_range(op, total) || !anchor_hashes_match(lines, op) {
+            return None;
+        }
+    }
+    for w in &warnings {
+        crate::commands::patch::emit_apply_warning(w);
+    }
+    if crate::normalize::has_mixed_line_endings(&fc.raw) {
+        crate::commands::patch::warn_mixed_line_endings(fc.newline.to_line_ending());
+    }
+    Some(ops)
 }
 
 /// Try the streaming fast-path for a patch. `Ok(Some(changeset))`
@@ -960,16 +1230,9 @@ pub(crate) fn try_stream_patch<W: Write, E: Write>(
 ) -> Result<Option<ChangeSet>, HashlineError> {
     #[cfg(test)]
     STREAM_PATCH_TAKEN.store(false, std::sync::atomic::Ordering::SeqCst);
-    if cmd.dry_run || emit_anchors {
-        return Ok(None);
-    }
-    if matches!(ctx.output_mode(), OutputMode::Verbose) {
-        return Ok(None);
-    }
-    if !matches!(fc.newline, crate::document::NewlineStyle::Lf)
-        || !fc.bom.is_empty()
-        || crate::normalize::has_mixed_line_endings(&fc.raw)
-    {
+    // Dry-run never writes: the caller routes it to `try_stream_dry_run`
+    // instead, but refuse to write from here even if miscalled.
+    if cmd.dry_run {
         return Ok(None);
     }
     let lines = fc.lines();
@@ -981,35 +1244,9 @@ pub(crate) fn try_stream_patch<W: Write, E: Write>(
     if total < STREAM_PATCH_MIN_LINES {
         return Ok(None);
     }
-    // Block ops resolve their span against owned `LineEntry`s; build
-    // them only when the patch carries block edits, so simple patches
-    // pay no clone at all.
-    let block_entries: Option<Vec<LineEntry>> = if crate::block::has_block_edit(edits) {
-        Some(fc.lines_without_hashes())
-    } else {
-        None
-    };
-    let block_ctx = block_entries.as_ref().map(|entries| BlockCtx {
-        entries,
-        lines: &lines,
-        total,
-        path: &cmd.file,
-    });
-    let Some((ops, warnings)) = classify_stream_ops(edits, block_ctx.as_ref()) else {
+    let Some(ops) = classify_and_validate(edits, fc, &lines, total, &cmd.file) else {
         return Ok(None);
     };
-    for op in &ops {
-        if !op_in_range(op, total) || !anchor_hashes_match(&lines, op) {
-            return Ok(None);
-        }
-    }
-    // Emit the boundary-echo warnings collected while classifying block
-    // swaps only now that the fast path is committed: emitting them any
-    // earlier would double-report when a later check falls back and the
-    // normal path re-applies the patch.
-    for w in &warnings {
-        crate::commands::patch::emit_apply_warning(w);
-    }
     let new_count = ops.iter().fold(total, |n, op| op.new_line_count(n));
     let trailing_after = crate::commands::patch::effective_trailing_newline(
         edits,
@@ -1017,15 +1254,81 @@ pub(crate) fn try_stream_patch<W: Write, E: Write>(
         fc.trailing_newline,
         new_count > 0,
     );
-    let (file_hash, new_count) = stream_write(&cmd.file, fc, &ops, &lines, total, trailing_after)?;
+    // Verbose mode dumps the full file from `lines` in
+    // `render_patch_output`; it ignores anchors, so there is nothing
+    // to collect there.
+    let collect_anchors = emit_anchors && !matches!(ctx.output_mode(), OutputMode::Verbose);
+    let (file_hash, new_count, updated_anchors) = stream_write(
+        &cmd.file,
+        fc,
+        &ops,
+        &lines,
+        total,
+        trailing_after,
+        fc.newline.separator(),
+        fc.bom.as_str(),
+        collect_anchors,
+    )?;
     #[cfg(test)]
     STREAM_PATCH_TAKEN.store(true, std::sync::atomic::Ordering::SeqCst);
-    Ok(Some(changeset_for(&ops, file_hash, new_count, total)))
+    Ok(Some(changeset_for(
+        &ops,
+        file_hash,
+        new_count,
+        total,
+        updated_anchors,
+    )))
+}
+
+/// Streaming dry-run: stream the patch into an in-memory buffer
+/// (normalized text, `\n` separators, no BOM) and diff it against the
+/// original normalized text — the same diff the normal dry-run path
+/// reports, without cloning the file, joining, or writing. Returns the
+/// diff rows, or `None` to fall back to the normal dry-run path.
+/// `path` is the target file (its extension drives block-span
+/// resolution, exactly as in the write path).
+pub(crate) fn try_stream_dry_run(
+    fc: &FileContent,
+    edits: &[Edit],
+    path: &Path,
+) -> Result<Option<Vec<String>>, HashlineError> {
+    let lines = fc.lines();
+    let total = if fc.trailing_newline && !lines.is_empty() {
+        lines.len() - 1
+    } else {
+        lines.len()
+    };
+    if total < STREAM_PATCH_MIN_LINES {
+        return Ok(None);
+    }
+    let Some(ops) = classify_and_validate(edits, fc, &lines, total, path) else {
+        return Ok(None);
+    };
+    let new_count = ops.iter().fold(total, |n, op| op.new_line_count(n));
+    let trailing_after = crate::commands::patch::effective_trailing_newline(
+        edits,
+        total,
+        fc.trailing_newline,
+        new_count > 0,
+    );
+    let mut buf: Vec<u8> = Vec::new();
+    {
+        let mut em = Emitter::new(&mut buf, "\n", "", false)?;
+        emit_ops(&mut em, &ops, &lines, total, new_count, trailing_after)?;
+        em.finish()?;
+    }
+    // Every emitted byte came from a `&str` line or a `"\n"` separator,
+    // so the buffer is valid UTF-8 by construction.
+    let result = String::from_utf8(buf).expect("streamed patch output is valid UTF-8");
+    Ok(Some(crate::commands::patch::format_diff(
+        &fc.normalized,
+        &result,
+    )))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_stream_ops, try_stream_patch};
+    use super::{changeset_for, classify_stream_ops, try_stream_dry_run, try_stream_patch};
     use crate::context::{CommandContext, OutputMode};
     use crate::document::FileContent;
     use crate::parser::parse_patch;
@@ -1036,6 +1339,12 @@ mod tests {
 
     fn hh16(content: &str, line: usize) -> String {
         crate::hash::format_short_hash16(crate::hash::short_hash_value16_indexed(content, line))
+    }
+
+    /// Classify against an empty line table (no boundary repair
+    /// possible) — for shape-only tests that need no file.
+    fn classify(edits: &[crate::types::Edit]) -> Option<(Vec<super::StreamOp>, Vec<String>)> {
+        classify_stream_ops(edits, &[], 150, None)
     }
 
     fn big_content(n: usize) -> String {
@@ -1166,6 +1475,25 @@ mod tests {
         patch_text: &str,
         filename: &str,
     ) -> (String, crate::types::ChangeSet) {
+        normal_apply_inner(content, patch_text, filename, false)
+    }
+
+    /// Like [`normal_apply`] but with `--emit-anchors`, so the fresh
+    /// anchor listing can be compared too.
+    fn normal_apply_anchors(
+        content: &str,
+        patch_text: &str,
+        filename: &str,
+    ) -> (String, crate::types::ChangeSet) {
+        normal_apply_inner(content, patch_text, filename, true)
+    }
+
+    fn normal_apply_inner(
+        content: &str,
+        patch_text: &str,
+        filename: &str,
+        emit_anchors: bool,
+    ) -> (String, crate::types::ChangeSet) {
         let _ = crate::commands::patch::take_apply_warnings();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(filename);
@@ -1199,7 +1527,7 @@ mod tests {
             &edits,
             op_count,
             fc.trailing_newline,
-            false,
+            emit_anchors,
         )
         .unwrap();
         let trailing = crate::commands::patch::effective_trailing_newline(
@@ -1214,6 +1542,70 @@ mod tests {
             lines.join("\n")
         };
         (result, cs)
+    }
+
+    /// The normal path's dry-run diff rows for `patch_text`, for
+    /// parity checks against `try_stream_dry_run`. Mirrors `run()`'s
+    /// dry-run branch: apply in memory, then diff the LF-normalized
+    /// result against the original normalized text.
+    fn normal_dry_run(content: &str, patch_text: &str, filename: &str) -> Vec<String> {
+        let _ = crate::commands::patch::take_apply_warnings();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(filename);
+        std::fs::write(&path, content).unwrap();
+        let fc = FileContent::load(&path).unwrap();
+        let (edits, _, _, _) = parse_patch(patch_text);
+        let orig_line_count = if content.is_empty() {
+            0
+        } else {
+            let mut parts: Vec<&str> = content.split('\n').collect();
+            if content.ends_with('\n') {
+                parts.pop();
+            }
+            parts.len()
+        };
+        let mut lines: Vec<String> = if content.is_empty() {
+            Vec::new()
+        } else {
+            let mut parts: Vec<&str> = content.split('\n').collect();
+            if content.ends_with('\n') {
+                parts.pop();
+            }
+            parts.iter().map(|s| s.to_string()).collect()
+        };
+        let entries = fc.lines_with_hashes();
+        crate::commands::patch::apply_edits(&mut lines, &entries, &path, &edits).unwrap();
+        let trailing = crate::commands::patch::effective_trailing_newline(
+            &edits,
+            orig_line_count,
+            fc.trailing_newline,
+            !lines.is_empty(),
+        );
+        let result = if trailing && !lines.is_empty() {
+            lines.join("\n") + "\n"
+        } else if lines.is_empty() {
+            String::new()
+        } else {
+            lines.join("\n")
+        };
+        crate::commands::patch::format_diff(&fc.normalized, &result)
+    }
+
+    /// The streaming dry-run's diff rows, or `None` when it falls back.
+    /// Also asserts the file was left untouched.
+    fn stream_dry_run(content: &str, patch_text: &str, filename: &str) -> Option<Vec<String>> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(filename);
+        std::fs::write(&path, content).unwrap();
+        let fc = FileContent::load(&path).unwrap();
+        let (edits, _, _, _) = parse_patch(patch_text);
+        let rows = try_stream_dry_run(&fc, &edits, &path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            content,
+            "dry-run must not write the file"
+        );
+        rows
     }
 
     fn try_stream_on(
@@ -1276,7 +1668,7 @@ mod tests {
     #[test]
     fn classify_swap_single_line() {
         let (edits, _, _, _) = parse_patch("SWAP 5:\n+replaced");
-        let ops = classify_stream_ops(&edits, None).unwrap().0;
+        let ops = classify(&edits).unwrap().0;
         assert_eq!(ops.len(), 1);
         assert!(matches!(
             ops[0],
@@ -1291,7 +1683,7 @@ mod tests {
     #[test]
     fn classify_delete_range_and_insert() {
         let (edits, _, _, _) = parse_patch("DEL 2..4");
-        let ops = classify_stream_ops(&edits, None).unwrap().0;
+        let ops = classify(&edits).unwrap().0;
         assert_eq!(ops.len(), 1);
         assert!(matches!(
             ops[0],
@@ -1302,7 +1694,7 @@ mod tests {
             }
         ));
         let (edits, _, _, _) = parse_patch("INS.POST 3:\n+new");
-        let ops = classify_stream_ops(&edits, None).unwrap().0;
+        let ops = classify(&edits).unwrap().0;
         assert_eq!(ops.len(), 1);
         assert!(matches!(
             ops[0],
@@ -1311,15 +1703,38 @@ mod tests {
     }
 
     #[test]
-    fn classify_accepts_multi_op_and_rejects_unequal_swap() {
+    fn classify_accepts_unequal_swap() {
         let (edits, _, _, _) = parse_patch("SWAP 2:\n+a\nSWAP 5:\n+b");
-        let ops = classify_stream_ops(&edits, None).unwrap().0;
+        let ops = classify(&edits).unwrap().0;
         assert_eq!(ops.len(), 2);
         assert!(matches!(ops[0], super::StreamOp::Swap { start: 2, .. }));
         assert!(matches!(ops[1], super::StreamOp::Swap { start: 5, .. }));
-        // 2 replacements for 1 deleted line: not 1-for-1.
+        // 2 replacements for 1 deleted line: streams (range replacement).
         let (edits, _, _, _) = parse_patch("SWAP 2:\n+a\n+b");
-        assert!(classify_stream_ops(&edits, None).is_none());
+        let ops = classify(&edits).unwrap().0;
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(
+            ops[0],
+            super::StreamOp::Swap {
+                start: 2,
+                end: 2,
+                ..
+            }
+        ));
+        assert_eq!(ops[0].inserted_texts().len(), 2);
+        // 1 replacement for 3 deleted lines: streams (shrink).
+        let (edits, _, _, _) = parse_patch("SWAP 2..4:\n+a");
+        let ops = classify(&edits).unwrap().0;
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(
+            ops[0],
+            super::StreamOp::Swap {
+                start: 2,
+                end: 4,
+                ..
+            }
+        ));
+        assert_eq!(ops[0].inserted_texts().len(), 1);
     }
 
     #[test]
@@ -1478,24 +1893,6 @@ mod tests {
         let cs = try_stream_patch(&mut ctx, &cmd, &fc, &edits, false).unwrap();
         assert!(cs.is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
-    }
-
-    #[test]
-    fn stream_falls_back_for_verbose_emit_anchors_dry_run_and_crlf() {
-        let content = big_content(150);
-        let (took, after) = try_stream_on(&content, "SWAP 100:\n+x", false, true, false);
-        assert!(!took, "verbose must fall back");
-        assert_eq!(after, content);
-        let (took, after) = try_stream_on(&content, "SWAP 100:\n+x", false, false, true);
-        assert!(!took, "emit-anchors must fall back");
-        assert_eq!(after, content);
-        let (took, after) = try_stream_on(&content, "SWAP 100:\n+x", true, false, false);
-        assert!(!took, "dry-run must fall back");
-        assert_eq!(after, content);
-        let crlf = content.replace('\n', "\r\n");
-        let (took, after) = try_stream_on(&crlf, "SWAP 100:\n+x", false, false, false);
-        assert!(!took, "CRLF must fall back");
-        assert_eq!(after, crlf);
     }
 
     #[test]
@@ -1698,17 +2095,28 @@ mod tests {
     }
 
     #[test]
-    fn stream_multi_op_insert_inside_range_falls_back() {
+    fn stream_multi_op_insert_inside_range_streams() {
+        // An insert anchored inside a swapped range lands right after
+        // the replacement, ordered by gap — the normal path's rebuild.
+        // (Previously a fallback; the gap writer now places it.)
         let content = big_content(150);
-        let (taken, after) = try_stream_on(
-            &content,
-            "SWAP 50..52:\n+a\n+b\n+c\nINS.PRE 51:\n+inside",
-            false,
-            false,
-            false,
-        );
-        assert!(!taken);
-        assert_eq!(after, content);
+        let patch_text = "SWAP 50..52:\n+a\n+b\n+c\nINS.PRE 51:\n+inside";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 151);
+        assert_eq!(lines[49], "a");
+        assert_eq!(lines[50], "b");
+        assert_eq!(lines[51], "c");
+        assert_eq!(lines[52], "inside");
+        assert_eq!(lines[53], "line 53");
+        assert_eq!(cs.edits_applied, 2);
+        assert_eq!(cs.modified.len(), 3);
+        assert_eq!(cs.inserted.len(), 1);
+        assert_eq!(cs.inserted[0].line, 53);
+        assert_eq!(cs.inserted[0].content, "inside");
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
     }
 
     #[test]
@@ -2078,5 +2486,556 @@ mod tests {
         );
         assert!(!taken);
         assert_eq!(after, content);
+    }
+
+    // ---- New in this PR: unequal-length SWAP ----
+
+    #[test]
+    fn stream_unequal_swap_grows_file() {
+        let content = big_content(150);
+        let patch_text = "SWAP 100:\n+new-a\n+new-b\n+new-c";
+        let (after, path, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 152);
+        assert_eq!(lines[99], "new-a");
+        assert_eq!(lines[100], "new-b");
+        assert_eq!(lines[101], "new-c");
+        assert_eq!(lines[102], "line 101");
+        assert_eq!(cs.edits_applied, 1);
+        assert_eq!(cs.modified.len(), 1);
+        assert_eq!(cs.modified[0].line, 100);
+        assert_eq!(cs.modified[0].content, "new-a");
+        assert_eq!(cs.inserted.len(), 2);
+        assert_eq!(cs.inserted[0].line, 101);
+        assert_eq!(cs.inserted[1].line, 102);
+        assert!(cs.deleted.is_empty());
+        let fc = FileContent::load(&path).unwrap();
+        assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_unequal_swap_shrinks_file() {
+        let content = big_content(150);
+        let patch_text = "SWAP 100..102:\n+only";
+        let (after, path, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 148);
+        assert_eq!(lines[99], "only");
+        assert_eq!(lines[100], "line 103");
+        assert_eq!(cs.modified.len(), 1);
+        assert_eq!(cs.modified[0].line, 100);
+        assert_eq!(cs.modified[0].content, "only");
+        assert_eq!(cs.deleted, vec![101, 102]);
+        let fc = FileContent::load(&path).unwrap();
+        assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    // ---- New in this PR: line-SWAP boundary-echo repair ----
+
+    #[test]
+    fn stream_line_swap_boundary_echo_repaired() {
+        // Two-sided echo on a line SWAP: the payload restates the
+        // surviving `fn alpha() {` above and `}` below the range. The
+        // normal path auto-repairs it away; the stream path must land
+        // the same bytes (and surface the same warning). Previously the
+        // stream path had no repair for line swaps at all — a latent
+        // byte divergence, hidden because echo payloads are usually
+        // longer than the range (and therefore fell back).
+        let content = block_content();
+        let patch_text = "SWAP 102..104:\n+fn alpha() {\n+    let a = 9;\n+}";
+        let (after, _, _dir, cs) =
+            stream_patch_file(&content, patch_text, "a.rs", false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 148);
+        assert_eq!(lines[100], "fn alpha() {");
+        assert_eq!(lines[101], "    let a = 9;");
+        assert_eq!(lines[102], "}");
+        assert_eq!(lines[103], "");
+        assert_eq!(lines[104], "fn beta() {");
+        assert_eq!(cs.modified.len(), 1);
+        assert_eq!(cs.modified[0].line, 102);
+        assert_eq!(cs.modified[0].content, "    let a = 9;");
+        assert_eq!(cs.deleted, vec![103, 104]);
+        let warnings = crate::commands::patch::take_apply_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("Auto-repaired a boundary echo")),
+            "expected repair warning, got {warnings:?}"
+        );
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.rs");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_line_swap_trailing_closer_echo_repaired() {
+        // Single-sided echo: the payload's trailing `}` duplicates the
+        // surviving closer below the range.
+        let content = block_content();
+        let patch_text = "SWAP 102..104:\n+    let a = 9;\n+}";
+        let (after, _, _dir, cs) =
+            stream_patch_file(&content, patch_text, "a.rs", false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 148);
+        assert_eq!(lines[101], "    let a = 9;");
+        assert_eq!(lines[102], "}");
+        let warnings = crate::commands::patch::take_apply_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("Auto-repaired a boundary echo")),
+            "expected repair warning, got {warnings:?}"
+        );
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.rs");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    // ---- New in this PR: inserts inside a line range ----
+
+    #[test]
+    fn stream_insert_inside_delete_range() {
+        let content = big_content(150);
+        let patch_text = "DEL 50..52\nINS.POST 51:\n+inside";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 148);
+        assert_eq!(lines[49], "inside");
+        assert_eq!(lines[50], "line 53");
+        assert_eq!(cs.modified.len(), 1);
+        assert_eq!(cs.modified[0].line, 50);
+        assert_eq!(cs.modified[0].content, "inside");
+        assert_eq!(cs.deleted, vec![51, 52]);
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_insert_after_range_end() {
+        // An insert anchored at the range's last line: the old writer
+        // drained `InsertAfter(end)` only while `line_no == end`, but
+        // that line is skipped by the range op — so it silently
+        // dropped the insert. The gap writer drains it at the top of
+        // the next line instead.
+        let content = big_content(150);
+        let patch_text = "DEL 50..52\nINS.POST 52:\n+after-end";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 148);
+        assert_eq!(lines[49], "after-end");
+        assert_eq!(lines[50], "line 53");
+        assert_eq!(cs.modified.len(), 1);
+        assert_eq!(cs.modified[0].line, 50);
+        assert_eq!(cs.modified[0].content, "after-end");
+        assert_eq!(cs.deleted, vec![51, 52]);
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_insert_before_range_start() {
+        let content = big_content(150);
+        let patch_text = "SWAP 50:\n+repl\nINS.PRE 50:\n+before";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 151);
+        assert_eq!(lines[49], "before");
+        assert_eq!(lines[50], "repl");
+        assert_eq!(lines[51], "line 51");
+        assert_eq!(cs.modified.len(), 1);
+        assert_eq!(cs.modified[0].line, 50);
+        assert_eq!(cs.modified[0].content, "before");
+        assert_eq!(cs.inserted.len(), 1);
+        assert_eq!(cs.inserted[0].line, 51);
+        assert_eq!(cs.inserted[0].content, "repl");
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_same_gap_inserts_keep_patch_order() {
+        // `INS.PRE 51` and `INS.POST 50` share gap 50. The normal path
+        // emits same-gap inserts in patch order; the old sort key
+        // (`After` phase 2 after `Before` phase 0 at the *next* line)
+        // always put the `POST` first — a latent ordering divergence.
+        let content = big_content(150);
+        let patch_text = "INS.PRE 51:\n+pre51\nINS.POST 50:\n+post50";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 152);
+        assert_eq!(lines[50], "pre51");
+        assert_eq!(lines[51], "post50");
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+        // And the reverse patch order reverses the lines.
+        let patch_text = "INS.POST 50:\n+post50\nINS.PRE 51:\n+pre51";
+        let (after, _, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines[50], "post50");
+        assert_eq!(lines[51], "pre51");
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    // ---- New in this PR: CRLF / CR / BOM / mixed endings ----
+
+    #[test]
+    fn stream_crlf_round_trip() {
+        let content = big_content(150).replace('\n', "\r\n");
+        let patch_text = "SWAP 100:\n+replaced 100\nINS.POST 50:\n+after50";
+        let (after, path, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        // The oracle runs on the normalized (LF) content: `normal_apply`
+        // builds its lines from the raw text, so it is only a valid
+        // oracle on LF, BOM-free input.
+        let (expected_lf, normal_cs) = normal_apply(&big_content(150), patch_text, "a.txt");
+        let expected = crate::normalize::restore_line_endings(
+            &expected_lf,
+            crate::normalize::LineEnding::Crlf,
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            expected.as_bytes(),
+            "stream CRLF bytes != normal-path CRLF bytes"
+        );
+        assert!(after.ends_with("\r\n"));
+        let fc = FileContent::load(&path).unwrap();
+        assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_bom_round_trip() {
+        let content = format!("\u{feff}{}", big_content(150));
+        let patch_text = "SWAP 100:\n+replaced 100";
+        let (after, path, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        // Oracle on the normalized (LF, BOM-free) content — see above.
+        let (expected_lf, normal_cs) = normal_apply(&big_content(150), patch_text, "a.txt");
+        let expected = format!("\u{feff}{expected_lf}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            expected.as_bytes(),
+            "stream BOM bytes != normal-path BOM bytes"
+        );
+        assert!(after.starts_with('\u{feff}'));
+        let fc = FileContent::load(&path).unwrap();
+        assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_crlf_no_trailing_newline() {
+        let content = (1..=150)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let patch_text = "SWAP 100:\n+replaced 100";
+        let (after, path, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        // Oracle on the normalized (LF, no trailing newline) content.
+        let lf = (1..=150)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (expected_lf, normal_cs) = normal_apply(&lf, patch_text, "a.txt");
+        let expected = crate::normalize::restore_line_endings(
+            &expected_lf,
+            crate::normalize::LineEnding::Crlf,
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+        assert!(!after.ends_with("\r\n"));
+        assert!(after.ends_with("line 150"));
+        let fc = FileContent::load(&path).unwrap();
+        assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_bom_only_after_delete_all() {
+        // Deleting every line of a BOM file leaves the BOM alone — not
+        // a lone newline (the trailing-newline flag must not leak
+        // through when the result is empty).
+        let content = format!("\u{feff}{}", big_content(150));
+        let patch_text = "DEL 1..150";
+        let (_after, path, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            "\u{feff}".as_bytes(),
+            "delete-all on a BOM file must leave only the BOM"
+        );
+        assert_eq!(cs.line_count, 0);
+        assert_eq!(
+            cs.file_hash,
+            crate::hash::compute_file_hash(""),
+            "hash of an emptied file is the hash of empty text"
+        );
+        // Oracle on the normalized (LF, BOM-free) content.
+        let (normal_after, normal_cs) = normal_apply(&big_content(150), patch_text, "a.txt");
+        assert_eq!(normal_after, "");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_delete_all_lines() {
+        let content = big_content(150);
+        let patch_text = "DEL 1..150";
+        let (after, _path, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        assert_eq!(after, "");
+        assert_eq!(cs.line_count, 0);
+        assert_eq!(cs.deleted.len(), 150);
+        let (normal_after, normal_cs) = normal_apply(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    #[test]
+    fn stream_mixed_endings_canonicalized() {
+        // Mostly-LF file with two CRLF lines: the write-back uses the
+        // dominant (LF) ending for every line, exactly like the normal
+        // path (which warns; the stream path emits the same warning).
+        let content = big_content(150)
+            .replacen("line 10\n", "line 10\r\n", 1)
+            .replacen("line 20\n", "line 20\r\n", 1);
+        assert!(crate::normalize::has_mixed_line_endings(&content));
+        let patch_text = "SWAP 100:\n+replaced 100";
+        let (after, path, _dir, cs) = stream_patch(&content, patch_text, false, false, false);
+        // Oracle on the normalized (LF) content — see the CRLF test.
+        let (expected_lf, normal_cs) = normal_apply(&big_content(150), patch_text, "a.txt");
+        assert_eq!(std::fs::read(&path).unwrap(), expected_lf.as_bytes());
+        assert!(!after.contains('\r'));
+        let fc = FileContent::load(&path).unwrap();
+        assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+    }
+
+    // ---- New in this PR: dry-run, verbose, --emit-anchors ----
+
+    #[test]
+    fn stream_dry_run_matches_normal() {
+        let content = big_content(150);
+        let patch_text =
+            "SWAP 50..52:\n+a\n+b\n+c\nINS.PRE 51:\n+inside\nSWAP 100:\n+repl100";
+        let rows = stream_dry_run(&content, patch_text, "a.txt");
+        assert!(rows.is_some(), "dry-run must stream");
+        assert_eq!(rows.unwrap(), normal_dry_run(&content, patch_text, "a.txt"));
+    }
+
+    #[test]
+    fn stream_dry_run_crlf_matches_normal() {
+        // The dry-run diff is over normalized text, so a CRLF file
+        // diffs exactly like its LF form.
+        let content = big_content(150).replace('\n', "\r\n");
+        let patch_text = "SWAP 100:\n+replaced 100";
+        let rows = stream_dry_run(&content, patch_text, "a.txt");
+        assert!(rows.is_some(), "dry-run must stream");
+        assert_eq!(rows.unwrap(), normal_dry_run(&content, patch_text, "a.txt"));
+    }
+
+    #[test]
+    fn stream_dry_run_via_run_matches_normal() {
+        // End to end through patch::run: the printed text diff is the
+        // normal dry-run's rows.
+        let content = big_content(150);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, &content).unwrap();
+        let patch_text = "SWAP 100:\n+replaced 100";
+        let cmd = crate::cli::PatchCmd {
+            file: path.clone(),
+            patch: patch_text.to_string(),
+            dry_run: true,
+            safe: false,
+            json: false,
+            verbose: false,
+            emit_anchors: false,
+            strict: false,
+            lock: false,
+            input_format: crate::cli::InputFormat::Text,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mode = crate::context::output_mode_for(&crate::cli::Commands::Patch(cmd.clone()));
+        let mut ctx = CommandContext::new(&mut stdout, &mut stderr, mode);
+        crate::commands::patch::run(&mut ctx, cmd).unwrap();
+        let expected: String = normal_dry_run(&content, patch_text, "a.txt")
+            .iter()
+            .map(|r| format!("{r}\n"))
+            .collect();
+        assert_eq!(String::from_utf8(stdout).unwrap(), expected);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    }
+
+    #[test]
+    fn stream_verbose_via_run_matches_normal() {
+        // End to end through patch::run: verbose mode streams now, and
+        // the renderer re-loads the just-written file for the dump —
+        // byte-identical to the normal path's full-file listing.
+        let content = big_content(150);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, &content).unwrap();
+        let patch_text = "SWAP 100:\n+replaced 100";
+        let cmd = crate::cli::PatchCmd {
+            file: path.clone(),
+            patch: patch_text.to_string(),
+            dry_run: false,
+            safe: false,
+            json: false,
+            verbose: true,
+            emit_anchors: false,
+            strict: false,
+            lock: false,
+            input_format: crate::cli::InputFormat::Text,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mode = crate::context::output_mode_for(&crate::cli::Commands::Patch(cmd.clone()));
+        let mut ctx = CommandContext::new(&mut stdout, &mut stderr, mode);
+        crate::commands::patch::run(&mut ctx, cmd).unwrap();
+        let (expected_text, _) = normal_apply(&content, patch_text, "a.txt");
+        let hash = crate::hash::compute_file_hash(&expected_text);
+        let mut expected = format!("[{}#{}]\n", path.display(), hash);
+        for (i, line) in expected_text.lines().enumerate() {
+            let h = crate::hash::format_short_hash16(
+                crate::hash::short_hash_value16_indexed(line, i + 1),
+            );
+            expected.push_str(&format!("{}:{}|{}\n", i + 1, h, line));
+        }
+        assert_eq!(String::from_utf8(stdout).unwrap(), expected);
+    }
+
+    #[test]
+    fn stream_emit_anchors_matches_normal() {
+        let content = big_content(150);
+        let patch_text = "SWAP 100:\n+replaced 100\nINS.POST 50:\n+after50";
+        let (after, path, _dir, cs) = stream_patch(&content, patch_text, false, false, true);
+        let (normal_after, normal_cs) = normal_apply_anchors(&content, patch_text, "a.txt");
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs, normal_cs, "stream changeset != normal-path changeset");
+        assert_eq!(cs.updated_anchors.len(), 151);
+        assert_eq!(cs.updated_anchors[99].content, "replaced 100");
+        assert_eq!(cs.updated_anchors[99].line, 100);
+        assert_eq!(cs.updated_anchors[50].content, "after50");
+        assert_eq!(cs.updated_anchors[50].line, 51);
+        let fc = FileContent::load(&path).unwrap();
+        assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
+    }
+
+    #[test]
+    fn stream_emit_anchors_json_via_run() {
+        // End to end through patch::run: the JSON payload carries the
+        // full fresh anchor listing, streamed piecewise.
+        let content = big_content(150);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, &content).unwrap();
+        let patch_text = "SWAP 100:\n+replaced 100";
+        let cmd = crate::cli::PatchCmd {
+            file: path.clone(),
+            patch: patch_text.to_string(),
+            dry_run: false,
+            safe: false,
+            json: true,
+            verbose: false,
+            emit_anchors: true,
+            strict: false,
+            lock: false,
+            input_format: crate::cli::InputFormat::Text,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mode = crate::context::output_mode_for(&crate::cli::Commands::Patch(cmd.clone()));
+        let mut ctx = CommandContext::new(&mut stdout, &mut stderr, mode);
+        crate::commands::patch::run(&mut ctx, cmd).unwrap();
+        let out = String::from_utf8(stdout).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(payload["success"], true);
+        let anchors = payload["updated_anchors"].as_array().unwrap();
+        assert_eq!(anchors.len(), 150);
+        assert_eq!(anchors[99]["content"], "replaced 100");
+        assert_eq!(anchors[99]["n"], 100);
+        assert_eq!(anchors[0]["content"], "line 1");
+        let fc = FileContent::load(&path).unwrap();
+        assert_eq!(payload["hash"], fc.hash);
+    }
+
+    // ---- New in this PR: changeset cap ----
+
+    #[test]
+    fn changeset_cap_truncates_per_category() {
+        // A wholesale rewrite (1200 lines replaced) reports only the
+        // first 1000 modified rows, exactly like the normal path's
+        // `compute_changeset`, and warns once.
+        let _ = crate::commands::patch::take_apply_warnings();
+        let replacement: Vec<String> = (1..=1200).map(|i| format!("new {i}")).collect();
+        let ops = vec![super::StreamOp::Swap {
+            start: 1,
+            end: 1200,
+            expected_first: None,
+            expected_last: None,
+            replacement,
+        }];
+        let cs = changeset_for(&ops, "abcd".to_string(), 1200, 1200, Vec::new());
+        assert_eq!(cs.modified.len(), 1000);
+        assert_eq!(cs.modified[0].line, 1);
+        assert_eq!(cs.modified[0].content, "new 1");
+        assert_eq!(cs.modified[999].line, 1000);
+        assert_eq!(cs.modified[999].content, "new 1000");
+        assert!(cs.inserted.is_empty());
+        assert!(cs.deleted.is_empty());
+        assert_eq!(cs.edits_applied, 1);
+        let warnings = crate::commands::patch::take_apply_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("changeset truncated: 200 changed lines")),
+            "expected truncation warning, got {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn stream_changeset_cap_matches_normal() {
+        // 1200 one-line swaps: both paths cap `modified` at 1000 and
+        // warn with the same text.
+        let content = big_content(1200);
+        let patch_text = (1..=1200)
+            .map(|i| format!("SWAP {i}:\n+new {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (after, path, _dir, cs) = stream_patch(&content, &patch_text, false, false, false);
+        let stream_warnings = crate::commands::patch::take_apply_warnings();
+        assert!(
+            stream_warnings
+                .iter()
+                .any(|w| w.contains("changeset truncated: 200 changed lines")),
+            "expected stream truncation warning, got {stream_warnings:?}"
+        );
+        assert_eq!(cs.modified.len(), 1000);
+        assert_eq!(cs.modified[0].line, 1);
+        assert_eq!(cs.modified[999].line, 1000);
+        let (normal_after, normal_cs) = normal_apply(&content, &patch_text, "a.txt");
+        let normal_warnings = crate::commands::patch::take_apply_warnings();
+        assert!(
+            normal_warnings
+                .iter()
+                .any(|w| w.contains("changeset truncated: 200 changed lines")),
+            "expected normal truncation warning, got {normal_warnings:?}"
+        );
+        assert_eq!(after, normal_after, "stream bytes != normal-path bytes");
+        assert_eq!(cs.modified, normal_cs.modified);
+        assert_eq!(cs.inserted, normal_cs.inserted);
+        assert_eq!(cs.deleted, normal_cs.deleted);
+        let fc = FileContent::load(&path).unwrap();
+        assert_eq!(cs.file_hash, fc.hash, "fast-path hash != read hash");
     }
 }
