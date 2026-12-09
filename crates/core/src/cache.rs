@@ -114,7 +114,13 @@ impl State {
             }
             self.order.push_back(key.clone());
         }
-        self.map.insert(key, Entry { content, fingerprint });
+        self.map.insert(
+            key,
+            Entry {
+                content,
+                fingerprint,
+            },
+        );
     }
 
     fn invalidate(&mut self, key: &Path) {
@@ -204,10 +210,7 @@ mod tests {
                 tv_usec: 0,
             },
         ];
-        assert_eq!(
-            unsafe { libc::utimes(c_path.as_ptr(), times.as_ptr()) },
-            0
-        );
+        assert_eq!(unsafe { libc::utimes(c_path.as_ptr(), times.as_ptr()) }, 0);
     }
 
     #[test]
