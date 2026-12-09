@@ -279,7 +279,13 @@ pub fn run<W: Write, E: Write>(
 
   It also exposes file resources (resources/list + resources/read):
   files seen this session as hashline://file/<path> URIs; a resource
-  read returns the same anchored listing as the read tool.
+  read returns the same anchored listing as the read tool. When the
+  client declares the roots capability in initialize, the server asks
+  for the workspace roots (roots/list, lazily at the first
+  resources/list) and resources/list only advertises files under those
+  roots; tools and resources/read are not restricted by roots (roots
+  are advisory, not access control), and roots are never fetched over
+  HTTP.
 
   It also exposes prompts (prompts/list + prompts/get): three static
   prompts (edit-with-anchors, multi-file-edit, find-and-patch) that
