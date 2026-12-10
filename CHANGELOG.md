@@ -12,7 +12,7 @@ Format: grouped by release tag (newest first). `Thanks` credits non-maintainer c
 > path fails with `ERR TARGET_EXISTS`). The dedicated `hashline remove` /
 > `hashline rename` commands remain available.
 
-## [Unreleased]
+## [v0.9.27] - 2026-12-10
 
 ### Added
 - Streaming patch: a `DEL.BLK` whose trailing blank line is already deleted by another op in the same patch no longer always falls back to the normal path. The consume is now skipped (span left unextended) when the covering op comes first in patch order — a `Delete`, or a `SWAP`'s delete rows — or when the covering op is a `CUT` (which skips already-deleted members in either order), or when the covering span is an `INS.BLK` span (which never deletes). A covering delete that comes *after* the `DEL.BLK` still falls back so the normal path raises its already-deleted error, as does a deleting block span covering the blank. (Issue #132.)
