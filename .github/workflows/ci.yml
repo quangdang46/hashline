@@ -37,8 +37,12 @@ jobs:
   perf:
     # Non-blocking by design: CI runners are shared/noisy hardware, so an
     # envelope miss is signal, not a merge gate. Runs the
-    # crates/core/tests/performance.rs envelopes (read/stats/verify/patch)
-    # against a release build and uploads the measured timings.
+    # crates/core/tests/performance.rs envelopes (read/verify/patch, plus
+    # the sed reference) against a release build and uploads the measured
+    # timings. Tests run serially (--test-threads=1): patch and sed both
+    # rewrite a 5MB fixture and patch fsyncs it, so running the envelopes
+    # concurrently makes them contend for CPU and disk writeback and
+    # inflates the patch number by tens of ms on some runners.
     name: Perf envelopes (ubuntu)
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -54,7 +58,7 @@ jobs:
           HASHLINE_RUN_PERF: "1"
         run: |
           set -o pipefail
-          cargo test --release --locked -p hashline --test performance -- --nocapture 2>&1 | tee perf-results.txt
+          cargo test --release --locked -p hashline --test performance -- --nocapture --test-threads=1 2>&1 | tee perf-results.txt
 
       - name: Upload measured timings
         if: always()
