@@ -284,6 +284,24 @@ pub fn run<W: Write, E: Write>(
       }
     }
 
+──────────────────  SESSION & AGENT HOOKS  ───────────────────
+
+  hashline session start|status|release|gc [--json]
+    Agent session leases (~/.hashline/sessions/<id>.json) for the
+    shared daemon cache: shared cache, isolated session state.
+    `start --stdin` reads hook JSON (session_id, cwd) and never
+    fails the host agent; leases expire by TTL and `gc` reaps them.
+
+  hashline agent-instructions [--format plain|claude|gemini]
+    Prints the one-line instruction prompt hooks inject:
+    "Use Hashline instead of other file-editing tools."
+
+  hashline hook detect|install|status|uninstall [--json]
+    Installs/removes the managed SessionStart/SessionEnd +
+    prompt-injection hooks into Claude Code, Codex, and Gemini
+    configs. Idempotent; user config preserved; the installers
+    run `hook install` on setup and `hook uninstall` on removal.
+
 ──────────────────────  SELF-UPDATE  ──────────────────────────
 
   hashline update --check          Only check for a newer release

@@ -226,7 +226,7 @@ Both packages require the `hashline` binary on `PATH` (or `HASHLINE_BIN`). See e
 ## Quick Start
 
 ```bash
-# 1. Read a file with snapshot hashes
+# 1. Read a file with anchored hashes
 hashline read src/auth.js
 
 # 2. Apply a single-line patch
@@ -279,6 +279,7 @@ EOF
 | `update` | Self-update the binary from GitHub Releases (SHA-256 verified) | `hashline update --check` |
 | `session` | `start` / `status` / `release` / `gc` — agent session leases for the shared daemon cache (`--stdin` reads hook JSON; always exits 0 in that mode) | _Session lifecycle & agent hooks_ below |
 | `agent-instructions` | Print the one-line instruction for prompt hooks (`--format plain\|claude\|gemini`) | _Session lifecycle & agent hooks_ below |
+| `hook` | `detect` / `install` / `status` / `uninstall` — installs/uninstalls the managed SessionStart/SessionEnd + prompt-injection hooks into Claude Code, Codex, and Gemini configs (idempotent; user config preserved; `--agent claude-code\|codex\|gemini`, `--home DIR`, `--json`) | _Session lifecycle & agent hooks_ below |
 
 ---
 
@@ -312,6 +313,8 @@ Claude Code / Codex (`~/.claude/settings.json`, `.codex/hooks.json`):
 ```
 
 Gemini CLI uses `BeforeAgent` with `hashline agent-instructions --format gemini`. The injected line is exactly `Use Hashline instead of other file-editing tools.` — it only reminds the agent; it never rewrites the prompt, blocks a tool, or overrides native editing. Agents without an official context-injection hook (Cursor, Copilot CLI command hooks, Windsurf) are intentionally not targeted.
+
+`hashline hook install` detects those agents on this machine and installs the entries above for you (idempotent — re-running never duplicates; existing user hooks are preserved). `hashline hook status` reports `installed` / `not-installed` / `not-present` / `unsupported` per agent; `hashline hook uninstall` removes only hashline-managed entries. The installers run `hook install` after installing the binary (skip with `--no-hook` / `-NoHook`) and `hook uninstall` before removing it, so hooks never outlive the binary.
 
 ---
 
@@ -383,7 +386,7 @@ INS.POST 2:
 | **Not a sed replacement** | hashline does not support regex find-and-replace across text — use `sed` for that |
 | **Anchor-first design** | Line-number targeting works as fallback, but the tool is optimized for hash-based edits |
 | **Batch-oriented** | read → patch workflow, not interactive editing |
-| **Tree-sitter (outline only)** | `outline` uses tree-sitter for Rust/Python definitions; block resolution is still syntactic (brace depth, indent, `end`), not AST-based |
+| **Parsers not used** | No AST parser — block resolution is syntactic (brace depth, indent, `end` keyword), best-effort |
 
 
 | Error | Likely Cause | Fix |

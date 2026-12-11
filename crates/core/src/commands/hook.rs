@@ -219,6 +219,7 @@ fn run_uninstall<W: Write, E: Write>(
         .unwrap_or_else(|| hashline_home_dir().unwrap_or_else(std::env::temp_dir));
     let agents = detect_agents(&home);
     let mut results = Vec::new();
+    let mut registry = load_registry(&home);
     for agent in &agents {
         if let Some(want) = cmd.agent.as_deref() {
             if !agent.agent.eq_ignore_ascii_case(want) {
@@ -234,12 +235,18 @@ fn run_uninstall<W: Write, E: Write>(
             continue;
         }
         let status = uninstall_for(agent)?;
+        if status == "uninstalled" || status == "unchanged" {
+            registry
+                .entries
+                .retain(|e| !(e.agent == agent.agent && e.config_path == agent.config_path));
+        }
         results.push(HookResult {
             agent: agent.agent.clone(),
             config_path: agent.config_path.clone(),
             status,
         });
     }
+    save_registry(&home, &registry)?;
     let report = HookReport {
         ok: true,
         action: "uninstall",
@@ -625,18 +632,18 @@ fn uninstall_codex(agent: &DetectedAgent) -> Result<String, HashlineError> {
 // Registry
 // ---------------------------------------------------------------------------
 
-fn registry_path(home: &Path) -> Result<PathBuf, HashlineError> {
-    let base = hashline_home_dir().ok_or_else(|| {
-        HashlineError::Io(std::io::Error::other("no home directory for hook registry"))
-    })?;
-    let _ = home;
-    Ok(base.join(".hashline").join("hooks.json"))
+/// Registry path is anchored under the *detection* `home` (the same
+/// directory `detect_agents`/install/uninstall use), never the real
+/// `hashline_home_dir()` — otherwise a test or an operator-supplied
+/// `--home` would leak entries into the real user's
+/// `~/.hashline/hooks.json` instead of the sandboxed location it asked
+/// for (bd-hook-registry-home-leak).
+fn registry_path(home: &Path) -> PathBuf {
+    home.join(".hashline").join("hooks.json")
 }
 
 fn load_registry(home: &Path) -> HookRegistry {
-    let Ok(path) = registry_path(home) else {
-        return HookRegistry::default();
-    };
+    let path = registry_path(home);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return HookRegistry::default();
     };
@@ -644,7 +651,7 @@ fn load_registry(home: &Path) -> HookRegistry {
 }
 
 fn save_registry(home: &Path, registry: &HookRegistry) -> Result<(), HashlineError> {
-    let path = registry_path(home)?;
+    let path = registry_path(home);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
