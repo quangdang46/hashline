@@ -500,7 +500,6 @@ dependencies = [
  "libc",
  "memchr",
  "memmap2",
- "once_cell",
  "predicates",
  "regex",
  "serde",
