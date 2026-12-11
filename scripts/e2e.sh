@@ -1368,14 +1368,20 @@ case_serve_default_socket_routing() {
     # bd-4knw: no HASHLINE_SOCKET/HASHLINE_URL — a daemon at the default
     # ~/.hashline/daemon.sock is found automatically; a stale socket
     # file falls through to local execution.
-    local home="$WORK/home"
-    mkdir -p "$home"
+    # Short HOME under /tmp: the default socket path must stay well
+    # under the ~104-byte sun_path limit (macOS mktemp dirs are long).
+    local home
+    home=$(mktemp -d /tmp/hl-home.XXXXXX)
     local sock="$home/.hashline/daemon.sock"
-    HOME="$home" "$HASHLINE" serve >/dev/null 2>&1 &
+    HOME="$home" "$HASHLINE" serve >"$WORK/serve-default.log" 2>&1 &
     local pid=$!
     local i
-    for i in $(seq 1 50); do [ -S "$sock" ] && break; sleep 0.1; done
-    if [ ! -S "$sock" ]; then kill "$pid" 2>/dev/null; _fail "default serve socket never appeared"; return; fi
+    for i in $(seq 1 150); do [ -S "$sock" ] && break; sleep 0.1; done
+    if [ ! -S "$sock" ]; then
+        kill "$pid" 2>/dev/null
+        echo "--- serve log ---" >&2; cat "$WORK/serve-default.log" >&2
+        _fail "default serve socket never appeared"; return
+    fi
     mk s.txt "daemon"
     OUT=$(env -u HASHLINE_SOCKET -u HASHLINE_URL HOME="$home" "$HASHLINE" patch "$WORK/s.txt" "INS.TAIL:
 +via-default-daemon" 2>&1)
