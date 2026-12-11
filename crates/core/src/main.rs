@@ -480,9 +480,6 @@ fn daemon_route(command: &Commands) -> Option<(&'static str, Value)> {
         }
         Commands::Search(_) => None, // daemon has no search tool yet; run locally
         Commands::Verify(_) => None, // daemon has no verify tool yet; run locally
-        // Durable snapshots live in the local snapshot dir; the daemon has
-        // no snapshot tools yet — run locally.
-        Commands::Snapshot(_) | Commands::Snapshots(_) | Commands::SnapshotRestore(_) => None,
         Commands::Guide(_)
         | Commands::Serve(_)
         | Commands::Mcp(_)
