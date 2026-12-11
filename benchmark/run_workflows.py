@@ -16,7 +16,9 @@ RESULTS_DIR = ROOT / "bench-results"
 NOW = datetime.now()
 RESULT_PATH = RESULTS_DIR / f"workflow-results-{NOW.strftime('%Y-%m-%d-%H-%M-%S')}.jsonl"
 REPEATS = 3
-PROFILE = os.environ.get("LINEHASH_BENCH_PROFILE", "fast")
+PROFILE = os.environ.get(
+    "HASHLINE_BENCH_PROFILE", os.environ.get("LINEHASH_BENCH_PROFILE", "fast")
+)
 
 
 def binary_path() -> Path:
@@ -48,6 +50,7 @@ class Scenario:
     initial: str
     working: str
     target_line: int
+    final_target_line: int
     old_line: str
     new_line: str
     expect_line: str
@@ -97,6 +100,7 @@ def scenario_exact_match() -> Scenario:
         initial=content,
         working=content,
         target_line=(len(lines) // 2) + 1,
+        final_target_line=(len(lines) // 2) + 1,
         old_line="    timeout: 3000,",
         new_line="    timeout: 5000,",
         expect_line="    timeout: 5000,",
@@ -117,6 +121,7 @@ def scenario_surrounding_drift() -> Scenario:
         initial=initial,
         working=working,
         target_line=(len(lines) // 2) + 1,
+        final_target_line=(len(lines) // 2) + 1,
         old_line="    timeout: 3000,",
         new_line="    timeout: 5000,",
         expect_line="    timeout: 5000,",
@@ -137,6 +142,7 @@ def scenario_target_drift() -> Scenario:
         initial=initial,
         working=working,
         target_line=(len(lines) // 2) + 1,
+        final_target_line=(len(lines) // 2) + 1,
         old_line="    timeout: 3000,",
         new_line="    timeout: 5000,",
         expect_line="    timeout: 5000,",
@@ -157,6 +163,7 @@ def scenario_duplicate_target() -> Scenario:
         initial=content,
         working=content,
         target_line=target_index + 1,
+        final_target_line=target_index + 1,
         old_line="    timeout: 3000,",
         new_line="    timeout: 5000,",
         expect_line="    timeout: 5000,",
@@ -176,12 +183,15 @@ def scenario_line_shift() -> Scenario:
         kind="line_shift",
         initial=initial,
         working=working,
-        target_line=(len(lines) // 2),
+        target_line=target_index + 1,
+        final_target_line=target_index + 2,
         old_line="    timeout: 3000,",
         new_line="    timeout: 5000,",
         expect_line="    timeout: 5000,",
         expect_success=False,
-        notes="A line was inserted above the target after the original read.",
+        notes="A line was inserted above the target after the original read; "
+        "patch anchors do not fuzzy-relocate (that is find-block only), so "
+        "hashline should fail loud with STALE_ANCHOR and not mutate.",
     )
 
 
@@ -207,11 +217,17 @@ def hashline_workflow(path: Path, scenario: Scenario) -> dict:
 
     command_count = 1
     total_ms = read_ms
-    stdout, stderr, code, edit_ms = run_hashline(["edit", str(path), anchor, scenario.new_line])
+    patch = f"SWAP {anchor}:\n+{scenario.new_line}"
+    stdout, stderr, code, edit_ms = run_hashline(["patch", str(path), patch])
     command_count += 1
     total_ms += edit_ms
     final_content = path.read_text()
-    edited_expected_target = code == 0 and scenario.expect_line in final_content
+    final_lines = final_content.splitlines()
+    edited_expected_target = (
+        code == 0
+        and len(final_lines) >= scenario.final_target_line
+        and final_lines[scenario.final_target_line - 1] == scenario.expect_line
+    )
     safe_rejection = code != 0 and not scenario.expect_success
     mutated_file = final_content != scenario.working
     matched_expected_outcome = edited_expected_target if scenario.expect_success else safe_rejection
@@ -226,7 +242,7 @@ def hashline_workflow(path: Path, scenario: Scenario) -> dict:
         "exit_code": code,
         "edited_expected_target": edited_expected_target,
         "safe_rejection": safe_rejection,
-        "unsafe_wrong_edit": code == 0 and not edited_expected_target and scenario.expect_success,
+        "unsafe_wrong_edit": code == 0 and mutated_file and not edited_expected_target,
         "mutated_file": mutated_file,
         "matched_expected_outcome": matched_expected_outcome,
         "estimated_tokens_processed": len(read_json) // 4,
@@ -240,7 +256,7 @@ def naive_workflow(path: Path, scenario: Scenario) -> dict:
     path.write_text(replaced)
     duration_ms = (time.perf_counter() - start) * 1000.0
     final_content = path.read_text()
-    target_line = final_content.splitlines()[scenario.target_line - 1]
+    target_line = final_content.splitlines()[scenario.final_target_line - 1]
     edited_expected_target = target_line == scenario.expect_line
     mutated_file = final_content != scenario.working
     safe_rejection = (not scenario.expect_success) and not mutated_file

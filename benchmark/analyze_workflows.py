@@ -82,9 +82,9 @@ def build_report(rows: list[dict], source_path: Path) -> str:
         lines.append(f"- Intended edit success rate: {data['edit_success_rate'] * 100:.1f}%")
         lines.append(f"- Safe rejection rate: {data['safe_rejection_rate'] * 100:.1f}%")
         lines.append(f"- Unsafe wrong edits: {data['unsafe_wrong_edit_count']}")
-        lines.append(f"- Median duration: {data['avg_ms']:.3f} ms")
-        lines.append(f"- Median commands: {data['avg_commands']:.2f}")
-        lines.append(f"- Median estimated tokens processed: {data['avg_tokens']:.1f}")
+        lines.append(f"- Mean of scenario median durations: {data['avg_ms']:.3f} ms")
+        lines.append(f"- Mean commands: {data['avg_commands']:.2f}")
+        lines.append(f"- Mean estimated tokens processed: {data['avg_tokens']:.1f}")
         lines.append("")
 
     lines.append("## Scenario comparison")
