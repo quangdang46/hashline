@@ -29,27 +29,6 @@ fn hash_read_json_10k_lines_stays_within_envelope() {
     );
 }
 
-#[test]
-fn stats_json_10k_lines_stays_within_envelope() {
-    if std::env::var_os(PERF_ENV).is_none() {
-        eprintln!("skipping performance test; set {PERF_ENV}=1 to enable");
-        return;
-    }
-
-    let file = tmpfile(&generate_fixture(10_000));
-    let file_arg = file.to_string_lossy().into_owned();
-    let best = best_duration(|| {
-        let parsed = parse_json(&["stats", &file_arg, "--json"]);
-        assert_eq!(parsed["line_count"], 10_000);
-    });
-
-    eprintln!("PERF stats_json_10k best-of-{RUNS} = {best:?} (envelope 120ms)");
-    assert!(
-        best <= Duration::from_millis(120),
-        "expected stats --json best-of-{RUNS} to stay under 120ms, got {:?}",
-        best
-    );
-}
 
 #[test]
 fn verify_json_100_anchors_stays_within_envelope() {

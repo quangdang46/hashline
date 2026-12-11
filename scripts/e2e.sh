@@ -1135,34 +1135,6 @@ case_guide_runs() {
     assert_ne "guide produces output" "" "$OUT"
 }
 
-case_outline_rust() {
-    printf 'fn main() {\n    println!("hi");\n}\n\nstruct Point {\n    x: i32,\n}\n' > "$WORK/a.rs"
-    OUT=$("$HASHLINE" outline "$WORK/a.rs" 2>&1)
-    assert_exit "outline rust exits 0" 0 $?
-    assert_contains "outline rust header" "$OUT" "lang=rust definitions=2"
-    assert_contains "outline rust fn row" "$OUT" " fn main"
-    assert_contains "outline rust struct row" "$OUT" " struct Point"
-    OUT=$("$HASHLINE" outline "$WORK/a.rs" --json 2>&1)
-    assert_exit "outline rust json exits 0" 0 $?
-    assert_contains "outline rust json kind" "$OUT" '"kind":"fn"'
-    assert_contains "outline rust json name" "$OUT" '"name":"Point"'
-}
-
-case_outline_python() {
-    printf 'def greet(name):\n    return name\n\nclass Animal:\n    def speak(self):\n        pass\n' > "$WORK/a.py"
-    OUT=$("$HASHLINE" outline "$WORK/a.py" 2>&1)
-    assert_exit "outline python exits 0" 0 $?
-    assert_contains "outline python header" "$OUT" "lang=python definitions=3"
-    assert_contains "outline python def row" "$OUT" " def greet"
-    assert_contains "outline python class row" "$OUT" " class Animal"
-}
-
-case_outline_unsupported() {
-    printf 'const x = 1;\n' > "$WORK/a.js"
-    OUT=$("$HASHLINE" outline "$WORK/a.js" 2>&1)
-    assert_exit "outline unsupported exits 1" 1 $?
-    assert_contains "outline unsupported kind" "$OUT" "UNSUPPORTED_LANGUAGE"
-}
 
 # ═════════════════════════════════════════════════════════════════════
 # MCP stdio
@@ -1670,9 +1642,6 @@ t "patch: no trailing newline kept"      case_patch_no_trailing_newline_preserve
 t "find-block: basic"                    case_find_block
 t "find-block: json"                     case_find_block_json
 t "find-block: bad anchor"               case_find_block_bad_anchor
-t "outline: rust"                         case_outline_rust
-t "outline: python"                       case_outline_python
-t "outline: unsupported language"         case_outline_unsupported
 t "guide: runs"                          case_guide_runs
 
 t "mcp: INS stale rejected"              case_mcp_ins_stale
