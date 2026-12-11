@@ -339,6 +339,8 @@ fn resolve_block_spans(
     ctx: &BlockCtx,
 ) -> Option<Vec<Option<(usize, usize)>>> {
     let mut spans: Vec<Option<(usize, usize)>> = vec![None; groups.len()];
+    // Cached brace scan shared by every block op in the patch.
+    let span_resolver = crate::builtin_resolver::SpanResolver::new(ctx.entries, ctx.path);
     for (gi, g) in groups.iter().enumerate() {
         let Some(Edit::Block {
             anchor,
@@ -358,7 +360,7 @@ fn resolve_block_spans(
                 return None;
             }
         }
-        let (s, e) = crate::builtin_resolver::resolve_span(ctx.entries, line - 1, ctx.path)?;
+        let (s, e) = span_resolver.resolve(line - 1)?;
         let start = s + 1;
         let end = (e + 1).min(ctx.total);
         if start > end || start > ctx.total {

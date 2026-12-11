@@ -13,9 +13,7 @@
 
 use crate::hash::AnchorHash;
 
-use crate::types::{
-    Anchor, BlockMode, BlockResolver, BlockResolverRequest, BlockSpan, Cursor, Edit, InsertMode,
-};
+use crate::types::{Anchor, BlockMode, BlockResolver, BlockSpan, Cursor, Edit, InsertMode};
 
 /// Why [`resolve_block_edits`] could not expand a deferred block edit.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -88,29 +86,38 @@ pub fn resolve_block_edits(
     // the same position-seeded scheme `read` reports (so symbol-only lines
     // validate too). Done before lowering, because the lowered edits no longer
     // carry the anchor the caller referenced.
-    let anchor_hashes: Option<Vec<u16>> = edits
-        .iter()
-        .any(|e| {
-            matches!(
-                e,
+    // Hash only the anchor lines actually checked — hashing the whole
+    // file for a handful of block ops was O(file) per patch.
+    let anchor_hashes: std::collections::HashMap<usize, u16> = {
+        let needed: Vec<usize> = edits
+            .iter()
+            .filter_map(|e| match e {
                 Edit::Block {
+                    anchor,
                     expected_hash: Some(_),
                     ..
-                }
-            )
-        })
-        .then(|| {
-            let lines: Vec<&str> = if text.is_empty() {
-                Vec::new()
-            } else {
-                text.split('\n').collect()
-            };
-            lines
-                .iter()
-                .enumerate()
-                .map(|(i, line)| crate::hash::short_hash_value16_indexed(line, i + 1))
+                } => Some(anchor.line),
+                _ => None,
+            })
+            .collect();
+        if needed.is_empty() || text.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            let lines: Vec<&str> = text.split('\n').collect();
+            needed
+                .into_iter()
+                .filter_map(|line| {
+                    lines.get(line.wrapping_sub(1)).map(|content| {
+                        (line, crate::hash::short_hash_value16_indexed(content, line))
+                    })
+                })
                 .collect()
-        });
+        }
+    };
+    // One resolver session for the whole patch: the built-in resolver
+    // builds its entries and brace scan once, instead of cloning the
+    // full text (and rescanning) per block op.
+    let mut session = resolver.map(|r| r.resolve_session(path, text));
 
     let mut resolved: Vec<Edit> = Vec::with_capacity(edits.len());
     let mut synth_index = 0usize;
@@ -129,9 +136,8 @@ pub fn resolve_block_edits(
             continue;
         };
 
-        if let (Some(expected), Some(hashes)) = (expected_hash, anchor_hashes.as_ref()) {
-            let idx = anchor.line.wrapping_sub(1);
-            if let Some(actual) = hashes.get(idx) {
+        if let Some(expected) = expected_hash {
+            if let Some(actual) = anchor_hashes.get(&anchor.line) {
                 if !expected.matches(*actual) {
                     return Err(BlockResolveError::StaleAnchor {
                         line: anchor.line,
@@ -151,13 +157,7 @@ pub fn resolve_block_edits(
         };
 
         // Attempt to resolve the block anchor.
-        let span = resolver.and_then(|r| {
-            r.resolve(&BlockResolverRequest {
-                path: path.to_string(),
-                text: text.to_string(),
-                line: anchor.line,
-            })
-        });
+        let span = session.as_mut().and_then(|resolve| resolve(anchor.line));
 
         match span {
             None => {

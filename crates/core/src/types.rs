@@ -228,4 +228,25 @@ pub struct BlockResolverRequest {
 /// an implementation (tree-sitter, brace-matching, etc.).
 pub trait BlockResolver: Send + Sync {
     fn resolve(&self, request: &BlockResolverRequest) -> Option<BlockSpan>;
+
+    /// Open a session resolving many anchors against the same
+    /// `(path, text)` snapshot. The returned closure takes a 1-indexed
+    /// line. Implementations may cache per-snapshot work (the built-in
+    /// resolver caches its whole-file brace scan) instead of redoing
+    /// it per anchor; the default forwards to [`Self::resolve`].
+    fn resolve_session<'a>(
+        &'a self,
+        path: &str,
+        text: &str,
+    ) -> Box<dyn FnMut(usize) -> Option<BlockSpan> + 'a> {
+        let path = path.to_string();
+        let text = text.to_string();
+        Box::new(move |line| {
+            self.resolve(&BlockResolverRequest {
+                path: path.clone(),
+                text: text.clone(),
+                line,
+            })
+        })
+    }
 }

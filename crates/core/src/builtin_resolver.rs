@@ -27,8 +27,10 @@
 //! resolver returns `None` so callers fail loudly (`BLOCK_UNRESOLVED` /
 //! `UnbalancedBlock`) instead of producing a wrong span.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::document::LineEntry;
 use crate::error::HashlineError;
@@ -62,6 +64,25 @@ impl BlockResolver for BuiltinBlockResolver {
             end: end + 1,
         })
     }
+
+    fn resolve_session<'a>(
+        &'a self,
+        path: &str,
+        text: &str,
+    ) -> Box<dyn FnMut(usize) -> Option<BlockSpan> + 'a> {
+        // Entries are built once for the whole session and the brace
+        // scan is cached inside the resolver, so a patch with many
+        // block ops pays one whole-file scan, not one per op.
+        let resolver = SpanResolver::owned(text_to_entries(text), PathBuf::from(path));
+        Box::new(move |line| {
+            resolver
+                .resolve(line.wrapping_sub(1))
+                .map(|(start, end)| BlockSpan {
+                    start: start + 1,
+                    end: end + 1,
+                })
+        })
+    }
 }
 
 /// Convert text to line entries (for resolver use).
@@ -72,8 +93,10 @@ fn text_to_entries(text: &str) -> Vec<LineEntry> {
     text.split('\n')
         .map(|s| LineEntry {
             content: s.to_string(),
-            short_hash: crate::hash::short_hash_value(s),
-            short_hash16: crate::hash::short_hash_value16(s),
+            // The resolver only reads content; hashing every line here
+            // was pure waste on large files.
+            short_hash: 0,
+            short_hash16: 0,
         })
         .collect()
 }
@@ -95,89 +118,160 @@ pub(crate) fn resolve_span(
     anchor_index: usize,
     path: &Path,
 ) -> Option<(usize, usize)> {
-    if anchor_index >= entries.len() {
-        return None;
-    }
-    // Drop the phantom trailing empty entry (`split('\n')` artifact on
-    // newline-terminated files) so no family can resolve a span that ends
-    // on — and thereby deletes — the file's final newline. Only truncate
-    // when the anchor itself is a real line; a phantom anchor keeps the
-    // full slice so indexing stays in bounds and resolution fails loudly.
-    let n = scan_len(entries);
-    let entries = if anchor_index < n {
-        &entries[..n]
-    } else {
-        entries
-    };
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    // `CMakeLists.txt` carries a `.txt` extension but is CMake source —
-    // detect it by basename, mirroring the `Dockerfile` special-case in
-    // `spec_for`. Without this, `family_for`/`spec_for`/`keyword_resolve`
-    // all see `txt` and apply the default (`//`-comment) spec, detaching
-    // `endif()`/`endfunction()` from their blocks.
-    let lang_ext = if is_cmake_source(path) { "cmake" } else { ext };
-    let spec = spec_for(lang_ext, path);
+    SpanResolver::new(entries, path).resolve(anchor_index)
+}
 
-    // The bool marks whether signature-continuation extension is safe:
-    // brace/indent spans can start on a multi-line signature tail (`) {`,
-    // `):`), but keyword-delimited spans (CMake `if(…)`, Svelte `{#if}`)
-    // legitimately end their header line with `)`/`>` and must not be
-    // walked upward into an enclosing construct.
-    let (mut span, sig_extendable) = match family_for(lang_ext) {
-        Family::Brace => brace_resolve(entries, anchor_index, &spec).map(|s| (s, true)),
-        Family::Indent => indent_resolve(entries, anchor_index, &spec)
-            .or_else(|| brace_resolve(entries, anchor_index, &spec))
-            .map(|s| (s, true)),
-        Family::Ruby => ruby_resolve(entries, anchor_index).map(|s| (s, true)),
-        Family::KeywordFirst => keyword_resolve(entries, anchor_index, lang_ext)
-            .map(|s| (s, false))
-            .or_else(|| brace_resolve(entries, anchor_index, &spec).map(|s| (s, true)))
-            .or_else(|| indent_resolve(entries, anchor_index, &spec).map(|s| (s, true))),
-        Family::BraceThenKeyword => {
-            if lang_ext == "php" {
-                php_resolve(entries, anchor_index, &spec)
-            } else {
-                brace_resolve(entries, anchor_index, &spec)
-                    .map(|s| (s, true))
-                    .or_else(|| {
-                        keyword_resolve(entries, anchor_index, lang_ext).map(|s| (s, false))
-                    })
-                    .or_else(|| indent_resolve(entries, anchor_index, &spec).map(|s| (s, true)))
-            }
+/// Per-snapshot block resolver with a cached whole-file brace scan.
+///
+/// A patch with many block ops resolves every anchor against the same
+/// pre-edit snapshot; without this cache each op re-ran the lexical
+/// `scan_all` over the entire file. The scan depends only on the
+/// entries slice actually scanned (phantom-truncated vs full — see
+/// [`SpanResolver::resolve`]) and the language spec, both fixed for a
+/// given snapshot+path, so it is computed at most twice per resolver
+/// (once per slice shape) and reused for every anchor.
+pub(crate) struct SpanResolver<'a> {
+    entries: Cow<'a, [LineEntry]>,
+    path: Cow<'a, Path>,
+    /// Cached `(brace pairs, heredocs)` per scanned slice shape:
+    /// index 0 = phantom-truncated slice, 1 = full slice.
+    scan: RefCell<[Option<(LineSpans, LineSpans)>; 2]>,
+}
+
+impl<'a> SpanResolver<'a> {
+    pub(crate) fn new(entries: &'a [LineEntry], path: &'a Path) -> Self {
+        Self {
+            entries: Cow::Borrowed(entries),
+            path: Cow::Borrowed(path),
+            scan: RefCell::new([None, None]),
         }
-        Family::Default => brace_resolve(entries, anchor_index, &spec)
-            .map(|s| (s, true))
-            .or_else(|| keyword_resolve(entries, anchor_index, lang_ext).map(|s| (s, false)))
-            .or_else(|| indent_resolve(entries, anchor_index, &spec).map(|s| (s, true))),
-    }?;
+    }
 
-    // Extend the span start upward over signature-continuation lines
-    // (multi-line `fn f(\n … \n) {`) and doc-comment/attribute/decorator
-    // lines, to a fixpoint (doc lines can themselves end in trigger chars).
-    // Skip entirely when the resolved start is itself a blank/comment-only
-    // line (e.g. a comment anchor that resolved to a single-line span) —
-    // extending upward there would swallow the enclosing header.
-    let start_has_code = {
-        let t = entries[span.0].content.trim();
-        !t.is_empty() && !code_part(t, &spec).trim().is_empty()
-    };
-    if start_has_code {
-        if sig_extendable {
-            loop {
-                let before = span.0;
-                span.0 = extend_signature_up(entries, span.0, &spec);
-                span.0 = extend_doc_up(entries, span.0, &spec);
-                if span.0 == before {
-                    break;
+    fn owned(entries: Vec<LineEntry>, path: PathBuf) -> Self {
+        Self {
+            entries: Cow::Owned(entries),
+            path: Cow::Owned(path),
+            scan: RefCell::new([None, None]),
+        }
+    }
+
+    /// Brace resolution against `entries` (a slice of this resolver's
+    /// snapshot), computing the whole-file scan only on first use.
+    fn brace_resolve(
+        &self,
+        entries: &[LineEntry],
+        anchor_index: usize,
+        spec: &Spec,
+    ) -> Option<(usize, usize)> {
+        let slot = usize::from(entries.len() == self.entries.len());
+        let mut cache = self.scan.borrow_mut();
+        let scan = cache[slot].get_or_insert_with(|| scan_all(entries, spec));
+        brace_resolve_with_scan(entries, anchor_index, spec, scan)
+    }
+
+    fn php_resolve(
+        &self,
+        entries: &[LineEntry],
+        anchor_index: usize,
+        spec: &Spec,
+    ) -> Option<(LineSpan, bool)> {
+        let brace = self.brace_resolve(entries, anchor_index, spec);
+        php_resolve_with_brace(entries, anchor_index, spec, brace)
+    }
+
+    pub(crate) fn resolve(&self, anchor_index: usize) -> Option<(usize, usize)> {
+        let entries: &[LineEntry] = &self.entries;
+        let path: &Path = &self.path;
+        if anchor_index >= entries.len() {
+            return None;
+        }
+        // Drop the phantom trailing empty entry (`split('\n')` artifact on
+        // newline-terminated files) so no family can resolve a span that ends
+        // on — and thereby deletes — the file's final newline. Only truncate
+        // when the anchor itself is a real line; a phantom anchor keeps the
+        // full slice so indexing stays in bounds and resolution fails loudly.
+        let n = scan_len(entries);
+        let entries = if anchor_index < n {
+            &entries[..n]
+        } else {
+            entries
+        };
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        // `CMakeLists.txt` carries a `.txt` extension but is CMake source —
+        // detect it by basename, mirroring the `Dockerfile` special-case in
+        // `spec_for`. Without this, `family_for`/`spec_for`/`keyword_resolve`
+        // all see `txt` and apply the default (`//`-comment) spec, detaching
+        // `endif()`/`endfunction()` from their blocks.
+        let lang_ext = if is_cmake_source(path) { "cmake" } else { ext };
+        let spec = spec_for(lang_ext, path);
+
+        // The bool marks whether signature-continuation extension is safe:
+        // brace/indent spans can start on a multi-line signature tail (`) {`,
+        // `):`), but keyword-delimited spans (CMake `if(…)`, Svelte `{#if}`)
+        // legitimately end their header line with `)`/`>` and must not be
+        // walked upward into an enclosing construct.
+        let (mut span, sig_extendable) = match family_for(lang_ext) {
+            Family::Brace => self
+                .brace_resolve(entries, anchor_index, &spec)
+                .map(|s| (s, true)),
+            Family::Indent => indent_resolve(entries, anchor_index, &spec)
+                .or_else(|| self.brace_resolve(entries, anchor_index, &spec))
+                .map(|s| (s, true)),
+            Family::Ruby => ruby_resolve(entries, anchor_index).map(|s| (s, true)),
+            Family::KeywordFirst => keyword_resolve(entries, anchor_index, lang_ext)
+                .map(|s| (s, false))
+                .or_else(|| {
+                    self.brace_resolve(entries, anchor_index, &spec)
+                        .map(|s| (s, true))
+                })
+                .or_else(|| indent_resolve(entries, anchor_index, &spec).map(|s| (s, true))),
+            Family::BraceThenKeyword => {
+                if lang_ext == "php" {
+                    self.php_resolve(entries, anchor_index, &spec)
+                } else {
+                    self.brace_resolve(entries, anchor_index, &spec)
+                        .map(|s| (s, true))
+                        .or_else(|| {
+                            keyword_resolve(entries, anchor_index, lang_ext).map(|s| (s, false))
+                        })
+                        .or_else(|| indent_resolve(entries, anchor_index, &spec).map(|s| (s, true)))
                 }
             }
-        } else {
-            // Keyword spans: doc comments still belong to the item, but
-            // signature walking is unsafe (see above).
-            span.0 = extend_doc_up(entries, span.0, &spec);
+            Family::Default => self
+                .brace_resolve(entries, anchor_index, &spec)
+                .map(|s| (s, true))
+                .or_else(|| keyword_resolve(entries, anchor_index, lang_ext).map(|s| (s, false)))
+                .or_else(|| indent_resolve(entries, anchor_index, &spec).map(|s| (s, true))),
+        }?;
+
+        // Extend the span start upward over signature-continuation lines
+        // (multi-line `fn f(\n … \n) {`) and doc-comment/attribute/decorator
+        // lines, to a fixpoint (doc lines can themselves end in trigger chars).
+        // Skip entirely when the resolved start is itself a blank/comment-only
+        // line (e.g. a comment anchor that resolved to a single-line span) —
+        // extending upward there would swallow the enclosing header.
+        let start_has_code = {
+            let t = entries[span.0].content.trim();
+            !t.is_empty() && !code_part(t, &spec).trim().is_empty()
+        };
+        if start_has_code {
+            if sig_extendable {
+                loop {
+                    let before = span.0;
+                    span.0 = extend_signature_up(entries, span.0, &spec);
+                    span.0 = extend_doc_up(entries, span.0, &spec);
+                    if span.0 == before {
+                        break;
+                    }
+                }
+            } else {
+                // Keyword spans: doc comments still belong to the item, but
+                // signature walking is unsafe (see above).
+                span.0 = extend_doc_up(entries, span.0, &spec);
+            }
         }
+        Some(span)
     }
-    Some(span)
 }
 
 /// `CMakeLists.txt` is CMake source regardless of its `.txt` extension —
@@ -1465,12 +1559,13 @@ fn extend_doc_up(entries: &[LineEntry], mut start: usize, spec: &Spec) -> usize 
 // Brace resolution
 // ---------------------------------------------------------------------------
 
-fn brace_resolve(
+fn brace_resolve_with_scan(
     entries: &[LineEntry],
     anchor_index: usize,
     spec: &Spec,
+    scan: &(LineSpans, LineSpans),
 ) -> Option<(usize, usize)> {
-    let (pairs, heredocs) = scan_all(entries, spec);
+    let (pairs, heredocs) = scan;
     // Innermost pair containing the anchor.
     if let Some(p) = pairs
         .iter()
@@ -1709,12 +1804,12 @@ fn ruby_resolve(entries: &[LineEntry], anchor_index: usize) -> Option<(usize, us
 /// over the enclosing brace block.
 ///
 /// Returns `(span, sig_extendable)` like the other family arms.
-fn php_resolve(
+fn php_resolve_with_brace(
     entries: &[LineEntry],
     anchor_index: usize,
     spec: &Spec,
+    brace: Option<(usize, usize)>,
 ) -> Option<(LineSpan, bool)> {
-    let brace = brace_resolve(entries, anchor_index, spec);
     let keyword_any = keyword_resolve(entries, anchor_index, "php");
     let keyword_containing = keyword_any.filter(|(s, e)| *s <= anchor_index && *e >= anchor_index);
     Some(match (brace, keyword_containing) {

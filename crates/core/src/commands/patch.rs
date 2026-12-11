@@ -1526,6 +1526,9 @@ fn apply_edits_cow<'a>(
     // invisible lines (Bug #102).
     let visible_lines = visible_entry_count(entries);
     let mut i = 0;
+    // One span resolver for the whole patch: its whole-file brace scan
+    // is cached, so N block ops cost one scan, not N.
+    let span_resolver = crate::builtin_resolver::SpanResolver::new(entries, path);
 
     // ---- gap-based position model -----------------------------------------
     //
@@ -2044,9 +2047,9 @@ fn apply_edits_cow<'a>(
                 // fail-closed, a block op whose resolved span overlaps lines
                 // an earlier op already removed is rejected outright rather
                 // than silently retargeting a neighbouring block.
-                let (orig_block_start, orig_block_end) =
-                    crate::builtin_resolver::resolve_span(entries, anchor_index, path)
-                        .ok_or(HashlineError::UnbalancedBlock { line_no })?;
+                let (orig_block_start, orig_block_end) = span_resolver
+                    .resolve(anchor_index)
+                    .ok_or(HashlineError::UnbalancedBlock { line_no })?;
 
                 // Convert the 0-based inclusive span over `entries` to 1-based
                 // original line numbers, clamped to real lines (`orig_len`).
