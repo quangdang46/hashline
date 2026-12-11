@@ -19,6 +19,7 @@ Flags:
   -EasyMode             Append the install dir to the *user* PATH if missing
   -Verify               Run `hashline --version` after install
   -NoMcp                Skip the auto-install of MCP provider configs
+  -NoHook               Skip the auto-install of coding-agent hooks
   -Quiet                Suppress info logs
   -Uninstall            Remove the binary and any easy-mode PATH entry
   -Help                 Show this help and exit
@@ -32,6 +33,7 @@ param(
     [switch] $EasyMode,
     [switch] $Verify,
     [switch] $NoMcp,
+    [switch] $NoHook,
     [switch] $Quiet,
     [switch] $Uninstall,
     [switch] $Help
@@ -118,6 +120,7 @@ function Get-Platform {
 
 function Invoke-Uninstall {
     $target = Join-Path $Dest $BinaryFile
+    Invoke-HookUninstall
     if (Test-Path $target) {
         Remove-Item -LiteralPath $target -Force
         Write-Ok "removed $target"
@@ -617,6 +620,25 @@ function Invoke-McpAutoInstall {
     foreach ($line in $results) { Write-Host $line }
 }
 
+function Invoke-HookAutoInstall {
+    if ($NoHook) { return }
+    $bin = Join-Path $Dest $BinaryFile
+    if (-not (Test-Path $bin)) { return }
+    Write-Info "auto-installing coding-agent hooks..."
+    try {
+        & $bin hook install | Out-Host
+    } catch {
+        Write-Warn "hook auto-install failed: $($_.Exception.Message)"
+    }
+}
+
+function Invoke-HookUninstall {
+    $bin = Join-Path $Dest $BinaryFile
+    if (Test-Path $bin) {
+        try { & $bin hook uninstall | Out-Host } catch { Write-Warn "hook cleanup failed: $($_.Exception.Message)" }
+    }
+}
+
 # ============================================================================
 # Main
 # ============================================================================
@@ -719,6 +741,7 @@ The version you asked for ($Version) does not include $archive. Either:
 
     # MCP install runs last so failures don't undo the binary install above.
     Invoke-McpAutoInstall
+    Invoke-HookAutoInstall
 
     # Final gate: the installed binary must report the requested version.
     # Never print [OK] on a stale destination again.

@@ -28,6 +28,12 @@ pub fn command_name(command: &Commands) -> &'static str {
             crate::cli::SessionSubcommand::Gc(_) => "session gc",
         },
         Commands::AgentInstructions(_) => "agent-instructions",
+        Commands::Hook(cmd) => match &cmd.command {
+            crate::cli::HookSubcommand::Detect(_) => "hook detect",
+            crate::cli::HookSubcommand::Install(_) => "hook install",
+            crate::cli::HookSubcommand::Uninstall(_) => "hook uninstall",
+            crate::cli::HookSubcommand::Status(_) => "hook status",
+        },
     }
 }
 
@@ -74,6 +80,7 @@ pub fn run_command<W: Write, E: Write>(
         Commands::AgentInstructions(cmd) => {
             commands::agent_instructions::run(&mut context, cmd).map(|_| 0)
         }
+        Commands::Hook(cmd) => commands::hook::run(&mut context, cmd).map(|_| 0),
     }?;
 
     Ok((exit_code, None))

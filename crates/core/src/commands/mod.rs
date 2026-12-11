@@ -3,6 +3,7 @@ pub mod common;
 pub mod file_lock;
 pub mod find_block;
 pub mod guide;
+pub mod hook;
 pub mod json_patch;
 pub mod patch;
 pub mod read;

@@ -12,6 +12,7 @@ EASY=0
 VERIFY=0
 FROM_SOURCE=0
 UNINSTALL=0
+NO_HOOK=0
 MAX_RETRIES=3
 DOWNLOAD_TIMEOUT=120
 LOCK_DIR="/tmp/${BINARY_NAME}-install.lock.d"
@@ -125,6 +126,10 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --uninstall)
+        --no-hook)
+            NO_HOOK=1
+            shift
+            ;;
             UNINSTALL=1
             shift
             ;;
@@ -138,6 +143,7 @@ while [ $# -gt 0 ]; do
 done
 
 do_uninstall() {
+    if [ -x "$DEST/$BINARY_NAME" ]; then "$DEST/$BINARY_NAME" hook uninstall >/dev/null 2>&1 || true; fi
     rm -f "$DEST/$BINARY_NAME" "$DEST/$BINARY_NAME.exe"
     for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
         [ -f "$rc" ] && sed_in_place "/${BINARY_NAME} installer/d" "$rc" 2>/dev/null || true
@@ -706,6 +712,9 @@ main() {
     hash -r 2>/dev/null || true
 
     run_mcp_auto_install || true
+    if [ "$NO_HOOK" -eq 0 ] && [ -x "$DEST/$BINARY_NAME" ]; then
+        "$DEST/$BINARY_NAME" hook install || log_warn "hook auto-install failed"
+    fi
     print_summary
 }
 

@@ -39,6 +39,7 @@ fn main() {
             | Commands::Update(_)
             | Commands::Session(_)
             | Commands::AgentInstructions(_)
+            | Commands::Hook(_)
     );
 
     // Resolve the daemon tool call up front. `None` means the command
@@ -485,7 +486,8 @@ fn daemon_route(command: &Commands) -> Option<(&'static str, Value)> {
         | Commands::Mcp(_)
         | Commands::Update(_)
         | Commands::Session(_)
-        | Commands::AgentInstructions(_) => None,
+        | Commands::AgentInstructions(_)
+        | Commands::Hook(_) => None,
     }
 }
 

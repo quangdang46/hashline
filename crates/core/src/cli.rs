@@ -32,8 +32,70 @@ pub enum Commands {
     Session(SessionCmd),
     /// Emit a one-line instruction for agent hooks (UserPromptSubmit/BeforeAgent).
     AgentInstructions(AgentInstructionsCmd),
+    Hook(HookCmd),
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "Detect coding agents and install/uninstall hashline hooks")]
+pub struct HookCmd {
+    #[command(subcommand)]
+    pub command: HookSubcommand,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Subcommand)]
+pub enum HookSubcommand {
+    /// Detect supported agents on this machine (no writes).
+    Detect(HookDetectCmd),
+    /// Install hashline hooks for detected agents.
+    Install(HookInstallCmd),
+    /// Remove hashline-managed hooks.
+    Uninstall(HookUninstallCmd),
+    /// Show install status per agent.
+    Status(HookStatusCmd),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "Detect coding agents on this machine (no writes)")]
+pub struct HookDetectCmd {
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "Install hashline hooks for detected agents")]
+pub struct HookInstallCmd {
+    /// Only install for this agent (claude-code|codex|gemini).
+    #[arg(long)]
+    pub agent: Option<String>,
+    /// Coding-agent home directory root to scan instead of ~.
+    #[arg(long)]
+    pub home: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "Remove hashline-managed hooks")]
+pub struct HookUninstallCmd {
+    /// Only uninstall from this agent (claude-code|codex|gemini).
+    #[arg(long)]
+    pub agent: Option<String>,
+    /// Coding-agent home directory root to scan instead of ~.
+    #[arg(long)]
+    pub home: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "Show hook install status per agent")]
+pub struct HookStatusCmd {
+    /// Coding-agent home directory root to scan instead of ~.
+    #[arg(long)]
+    pub home: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
 #[command(
     about = "Agent session lifecycle for shared cache/daemon reuse (start/status/release/gc)"

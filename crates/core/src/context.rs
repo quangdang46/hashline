@@ -77,6 +77,12 @@ pub fn output_mode_for(command: &Commands) -> OutputMode {
             crate::cli::SessionSubcommand::Gc(c) => flag_mode(c.json, false),
         },
         Commands::AgentInstructions(cmd) => flag_mode(cmd.json, false),
+        Commands::Hook(cmd) => match &cmd.command {
+            crate::cli::HookSubcommand::Detect(c) => flag_mode(c.json, false),
+            crate::cli::HookSubcommand::Install(c) => flag_mode(c.json, false),
+            crate::cli::HookSubcommand::Uninstall(c) => flag_mode(c.json, false),
+            crate::cli::HookSubcommand::Status(c) => flag_mode(c.json, false),
+        },
         Commands::Serve(_) | Commands::Mcp(_) => OutputMode::Verbose,
     }
 }
@@ -92,7 +98,7 @@ pub fn json_pretty_for(command: &Commands) -> bool {
         Commands::FindBlock(cmd) => cmd.pretty,
         Commands::Guide(_) | Commands::Remove(_) | Commands::Rename(_) => false,
         Commands::Update(_) => false,
-        Commands::Session(_) | Commands::AgentInstructions(_) => false,
+        Commands::Session(_) | Commands::AgentInstructions(_) | Commands::Hook(_) => false,
         Commands::Serve(_) | Commands::Mcp(_) => false,
     }
 }
