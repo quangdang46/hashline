@@ -64,7 +64,7 @@ pub struct HookDetectCmd {
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
 #[command(about = "Install hashline hooks for detected agents")]
 pub struct HookInstallCmd {
-    /// Only install for this agent (claude-code|codex|gemini).
+    /// Only install for this agent (claude-code|codex|gemini|droid|devin).
     #[arg(long)]
     pub agent: Option<String>,
     /// Coding-agent home directory root to scan instead of ~.
@@ -77,7 +77,7 @@ pub struct HookInstallCmd {
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
 #[command(about = "Remove hashline-managed hooks")]
 pub struct HookUninstallCmd {
-    /// Only uninstall from this agent (claude-code|codex|gemini).
+    /// Only uninstall from this agent (claude-code|codex|gemini|droid|devin).
     #[arg(long)]
     pub agent: Option<String>,
     /// Coding-agent home directory root to scan instead of ~.
@@ -213,6 +213,9 @@ pub enum AgentHookFormat {
     /// Gemini CLI BeforeAgent hook JSON (hookSpecificOutput.additionalContext).
     #[value(name = "gemini")]
     Gemini,
+    /// Factory Droid / Devin CLI hook JSON (`hookSpecificOutput.additionalContext` on `UserPromptSubmit`).
+    #[value(name = "droid")]
+    Droid,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]

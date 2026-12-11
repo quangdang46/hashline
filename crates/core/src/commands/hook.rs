@@ -4,8 +4,8 @@
 //! (SessionStart/SessionEnd lease registration + UserPromptSubmit/
 //! BeforeAgent instruction injection) into their native config files.
 //! Only agents with a native official injection hook are targeted:
-//! Claude Code, Codex CLI, Gemini CLI. Others are reported as unsupported
-//! and skipped — no workarounds.
+//! Claude Code, Codex CLI, Gemini CLI, Factory Droid, Devin CLI. Others
+//! (Cursor, Windsurf) are reported as unsupported and skipped — no workarounds.
 //!
 //! Install is idempotent and surgical: existing user config is preserved
 //! (JSON via parse/modify, Codex TOML via marker sections). Uninstall
@@ -41,6 +41,8 @@ pub enum AgentKind {
     ClaudeCode,
     Codex,
     Gemini,
+    Droid,
+    Devin,
     Unsupported,
 }
 
@@ -50,6 +52,8 @@ impl AgentKind {
             AgentKind::ClaudeCode => "claude-code",
             AgentKind::Codex => "codex",
             AgentKind::Gemini => "gemini",
+            AgentKind::Droid => "droid",
+            AgentKind::Devin => "devin",
             AgentKind::Unsupported => "unsupported",
         }
     }
@@ -169,7 +173,17 @@ fn run_install<W: Write, E: Write>(
             });
             continue;
         }
-        let status = install_for(agent)?;
+        let status = match install_for(agent) {
+            Ok(s) => s,
+            Err(e) => {
+                results.push(HookResult {
+                    agent: agent.agent.clone(),
+                    config_path: agent.config_path.clone(),
+                    status: format!("error: {e}"),
+                });
+                continue;
+            }
+        };
         // Track in registry (dedupe by agent+path).
         registry
             .entries
@@ -234,7 +248,17 @@ fn run_uninstall<W: Write, E: Write>(
             });
             continue;
         }
-        let status = uninstall_for(agent)?;
+        let status = match uninstall_for(agent) {
+            Ok(s) => s,
+            Err(e) => {
+                results.push(HookResult {
+                    agent: agent.agent.clone(),
+                    config_path: agent.config_path.clone(),
+                    status: format!("error: {e}"),
+                });
+                continue;
+            }
+        };
         if status == "uninstalled" || status == "unchanged" {
             registry
                 .entries
@@ -321,8 +345,12 @@ fn config_dir(home: &Path, name: &str) -> PathBuf {
     home.join(name)
 }
 
-/// Detect the three supported agents under `home` plus a few common
-/// unsupported ones (reported, never installed).
+/// Detect the five supported agents under `home` plus unsupported ones
+/// (reported, never installed). Droid/Devin configs:
+/// `~/.factory/hooks.json` (unwrapped event map) and
+/// `%APPDATA%\devin\config.json` on Windows / `~/.config/devin/config.json`
+/// elsewhere (wrapped under `hooks`), both Claude-shaped
+/// (`{matcher?, hooks:[{type,command}]}`).
 pub fn detect_agents(home: &Path) -> Vec<DetectedAgent> {
     let mut out = Vec::new();
     // Claude Code: ~/.claude/settings.json (or ~/.claude.json exists)
@@ -365,12 +393,31 @@ pub fn detect_agents(home: &Path) -> Vec<DetectedAgent> {
         present: gemini_dir.exists(),
         reason: "native SessionStart/SessionEnd + BeforeAgent".into(),
     });
+    // Factory Droid: ~/.factory/hooks.json (unwrapped event map)
+    let factory_dir = config_dir(home, ".factory");
+    out.push(DetectedAgent {
+        agent: "droid".into(),
+        kind: AgentKind::Droid,
+        supported: true,
+        config_path: factory_dir
+            .join("hooks.json")
+            .to_string_lossy()
+            .into_owned(),
+        present: factory_dir.exists(),
+        reason: "native SessionStart/SessionEnd + UserPromptSubmit".into(),
+    });
+    // Devin CLI: %APPDATA%/devin/config.json (Windows) or ~/.config/devin/config.json
+    let devin_dir = devin_config_dir(home);
+    out.push(DetectedAgent {
+        agent: "devin".into(),
+        kind: AgentKind::Devin,
+        supported: true,
+        config_path: devin_dir.join("config.json").to_string_lossy().into_owned(),
+        present: devin_dir.exists(),
+        reason: "native SessionStart/SessionEnd + UserPromptSubmit".into(),
+    });
     // Unsupported (reported only)
-    for (name, dir) in [
-        ("cursor", ".cursor"),
-        ("droid", ".factory"),
-        ("windsurf", ".codeium"),
-    ] {
+    for (name, dir) in [("cursor", ".cursor"), ("windsurf", ".codeium")] {
         let d = config_dir(home, dir);
         if d.exists() {
             out.push(DetectedAgent {
@@ -386,6 +433,16 @@ pub fn detect_agents(home: &Path) -> Vec<DetectedAgent> {
     out
 }
 
+/// Devin user-config directory under the detection `home`: `AppData/Roaming/devin`
+/// on Windows (where `%APPDATA%` is `<home>/AppData/Roaming`), else `.config/devin`.
+fn devin_config_dir(home: &Path) -> PathBuf {
+    if cfg!(windows) {
+        home.join("AppData").join("Roaming").join("devin")
+    } else {
+        home.join(".config").join("devin")
+    }
+}
+
 fn is_installed(agent: &DetectedAgent) -> bool {
     let path = Path::new(&agent.config_path);
     let Ok(text) = std::fs::read_to_string(path) else {
@@ -398,7 +455,8 @@ fn is_installed(agent: &DetectedAgent) -> bool {
 
 fn install_for(agent: &DetectedAgent) -> Result<String, HashlineError> {
     match agent.kind {
-        AgentKind::ClaudeCode | AgentKind::Gemini => install_json(agent),
+        AgentKind::ClaudeCode | AgentKind::Gemini | AgentKind::Devin => install_json(agent),
+        AgentKind::Droid => install_droid(agent),
         AgentKind::Codex => install_codex(agent),
         AgentKind::Unsupported => Ok("skipped-unsupported".into()),
     }
@@ -406,7 +464,8 @@ fn install_for(agent: &DetectedAgent) -> Result<String, HashlineError> {
 
 fn uninstall_for(agent: &DetectedAgent) -> Result<String, HashlineError> {
     match agent.kind {
-        AgentKind::ClaudeCode | AgentKind::Gemini => uninstall_json(agent),
+        AgentKind::ClaudeCode | AgentKind::Gemini | AgentKind::Devin => uninstall_json(agent),
+        AgentKind::Droid => uninstall_droid(agent),
         AgentKind::Codex => uninstall_codex(agent),
         AgentKind::Unsupported => Ok("skipped-unsupported".into()),
     }
@@ -435,7 +494,13 @@ fn install_json(agent: &DetectedAgent) -> Result<String, HashlineError> {
         serde_json::json!({})
     };
     if !root.is_object() {
-        root = serde_json::json!({});
+        return Err(HashlineError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "refusing to modify {}: top-level JSON is not an object (fix the file or remove it first)",
+                path.display()
+            ),
+        )));
     }
     let hooks = root
         .as_object_mut()
@@ -443,7 +508,13 @@ fn install_json(agent: &DetectedAgent) -> Result<String, HashlineError> {
         .entry("hooks")
         .or_insert_with(|| serde_json::json!({}));
     if !hooks.is_object() {
-        *hooks = serde_json::json!({});
+        return Err(HashlineError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "refusing to modify {}: `hooks` is not an object (fix the file or remove the key first)",
+                path.display()
+            ),
+        )));
     }
     let hooks_obj = hooks.as_object_mut().unwrap();
 
@@ -451,6 +522,8 @@ fn install_json(agent: &DetectedAgent) -> Result<String, HashlineError> {
     let release_cmd = "hashline session release --stdin";
     let prompt_cmd = if matches!(agent.kind, AgentKind::Gemini) {
         "hashline agent-instructions --format gemini"
+    } else if matches!(agent.kind, AgentKind::Devin) {
+        "hashline agent-instructions --format droid"
     } else {
         "hashline agent-instructions --format claude"
     };
@@ -470,7 +543,13 @@ fn install_json(agent: &DetectedAgent) -> Result<String, HashlineError> {
             .entry(event.to_string())
             .or_insert_with(|| serde_json::json!([]));
         if !arr.is_array() {
-            *arr = serde_json::json!([]);
+            return Err(HashlineError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to modify {}: `hooks.{event}` is not an array (fix the file first)",
+                    path.display()
+                ),
+            )));
         }
         let arr = arr.as_array_mut().unwrap();
         let has = arr.iter().any(|entry| {
@@ -510,6 +589,7 @@ fn uninstall_json(agent: &DetectedAgent) -> Result<String, HashlineError> {
         "hashline session release --stdin",
         "hashline agent-instructions --format claude",
         "hashline agent-instructions --format gemini",
+        "hashline agent-instructions --format droid",
     ];
     let mut changed = false;
     for event in [
@@ -520,19 +600,147 @@ fn uninstall_json(agent: &DetectedAgent) -> Result<String, HashlineError> {
     ] {
         if let Some(arr) = hooks.get_mut(event).and_then(|a| a.as_array_mut()) {
             let before = arr.len();
-            arr.retain(|entry| {
-                entry
-                    .get("hooks")
-                    .and_then(|h| h.as_array())
-                    .map(|hs| {
-                        hs.iter().all(|h| {
-                            !managed
-                                .iter()
-                                .any(|m| h.get("command").and_then(|c| c.as_str()) == Some(*m))
-                        })
-                    })
-                    .unwrap_or(true)
-            });
+            // CRITICAL safety: filter sub-hooks, never drop the whole entry —
+            // a user may group their own command hooks in the same entry.
+            arr.retain_mut(
+                |entry| match entry.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+                    Some(hs) => {
+                        let before_hs = hs.len();
+                        hs.retain(|h| {
+                            let cmd = h.get("command").and_then(|c| c.as_str());
+                            !cmd.is_some_and(|c| managed.contains(&c))
+                        });
+                        if hs.len() != before_hs {
+                            changed = true;
+                        }
+                        !hs.is_empty()
+                    }
+                    None => true,
+                },
+            );
+            if arr.len() != before {
+                changed = true;
+            }
+        }
+    }
+    if hooks.is_empty() {
+        root.as_object_mut().map(|o| o.remove("hooks"));
+    }
+    if !changed {
+        return Ok("unchanged".into());
+    }
+    write_json(path, &root)?;
+    Ok("uninstalled".into())
+}
+
+// ---------------------------------------------------------------------------
+// Factory Droid (`~/.factory/hooks.json`, UNWRAPPED event map — no `hooks` key)
+// ---------------------------------------------------------------------------
+
+fn install_droid(agent: &DetectedAgent) -> Result<String, HashlineError> {
+    let path = Path::new(&agent.config_path);
+    let mut root: serde_json::Value = if path.exists() {
+        let text = std::fs::read_to_string(path)?;
+        if text.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(&text).map_err(HashlineError::from)?
+        }
+    } else {
+        serde_json::json!({})
+    };
+    if !root.is_object() {
+        return Err(HashlineError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "refusing to modify {}: top-level JSON is not an object (fix the file or remove it first)",
+                path.display()
+            ),
+        )));
+    }
+    let hooks_obj = root.as_object_mut().unwrap();
+    let mut changed = false;
+    for (event, cmd) in [
+        ("SessionStart", "hashline session start --stdin"),
+        ("SessionEnd", "hashline session release --stdin"),
+        (
+            "UserPromptSubmit",
+            "hashline agent-instructions --format droid",
+        ),
+    ] {
+        let arr = hooks_obj
+            .entry(event.to_string())
+            .or_insert_with(|| serde_json::json!([]));
+        if !arr.is_array() {
+            return Err(HashlineError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to modify {}: `{event}` is not an array (fix the file first)",
+                    path.display()
+                ),
+            )));
+        }
+        let arr = arr.as_array_mut().unwrap();
+        let has = arr.iter().any(|entry| {
+            entry
+                .get("hooks")
+                .and_then(|h| h.as_array())
+                .map(|hs| {
+                    hs.iter()
+                        .any(|h| h.get("command").and_then(|c| c.as_str()) == Some(cmd))
+                })
+                .unwrap_or(false)
+        });
+        if !has {
+            arr.push(managed_hook_entry(cmd));
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok("unchanged".into());
+    }
+    write_json(path, &root)?;
+    Ok("installed".into())
+}
+
+fn uninstall_droid(agent: &DetectedAgent) -> Result<String, HashlineError> {
+    let path = Path::new(&agent.config_path);
+    if !path.exists() {
+        return Ok("not-present".into());
+    }
+    let text = std::fs::read_to_string(path)?;
+    let mut root: serde_json::Value = serde_json::from_str(&text).map_err(HashlineError::from)?;
+    let Some(hooks) = root.as_object_mut() else {
+        return Ok("unchanged".into());
+    };
+    let managed = [
+        "hashline session start --stdin",
+        "hashline session release --stdin",
+        "hashline agent-instructions --format claude",
+        "hashline agent-instructions --format gemini",
+        "hashline agent-instructions --format droid",
+    ];
+    let mut changed = false;
+    for event in [
+        "SessionStart",
+        "SessionEnd",
+        "UserPromptSubmit",
+        "BeforeAgent",
+    ] {
+        if let Some(arr) = hooks.get_mut(event).and_then(|a| a.as_array_mut()) {
+            let before = arr.len();
+            arr.retain_mut(
+                |entry| match entry.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+                    Some(hs) => {
+                        hs.retain(|h| {
+                            let cmd = h.get("command").and_then(|c| c.as_str());
+                            !cmd.is_some_and(|c| managed.contains(&c))
+                        });
+                        !hs.is_empty()
+                    }
+                    None => true,
+                },
+            );
             if arr.len() != before {
                 changed = true;
             }
@@ -540,9 +748,6 @@ fn uninstall_json(agent: &DetectedAgent) -> Result<String, HashlineError> {
                 hooks.remove(event);
             }
         }
-    }
-    if hooks.is_empty() {
-        root.as_object_mut().map(|o| o.remove("hooks"));
     }
     if !changed {
         return Ok("unchanged".into());
@@ -784,5 +989,103 @@ mod tests {
             text.contains("agent-instructions --format gemini"),
             "{text}"
         );
+    }
+
+    fn tmp_home_droid_devin() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".factory")).unwrap();
+        std::fs::create_dir_all(devin_config_dir(&home)).unwrap();
+        (dir, home)
+    }
+
+    #[test]
+    fn droid_install_unwrapped_idempotent_and_uninstall_surgical() {
+        let (_d, home) = tmp_home_droid_devin();
+        let cfg = home.join(".factory/hooks.json");
+        std::fs::write(
+            &cfg,
+            r#"{"SessionStart":[{"hooks":[{"type":"command","command":"echo mine"}]}]}"#,
+        )
+        .unwrap();
+        let agent = detect_agents(&home)
+            .into_iter()
+            .find(|a| a.agent == "droid")
+            .unwrap();
+        assert!(agent.supported && agent.present);
+        assert_eq!(install_for(&agent).unwrap(), "installed");
+        assert_eq!(install_for(&agent).unwrap(), "unchanged");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains("echo mine"), "user hook preserved:\n{text}");
+        assert!(text.contains("agent-instructions --format droid"), "{text}");
+        assert_eq!(uninstall_for(&agent).unwrap(), "uninstalled");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            text.contains("echo mine"),
+            "user hook must survive:\n{text}"
+        );
+        assert!(!text.contains("hashline session start --stdin"), "{text}");
+    }
+
+    #[test]
+    fn devin_install_wrapped_under_hooks_key() {
+        let (_d, home) = tmp_home_droid_devin();
+        let cfg = devin_config_dir(&home).join("config.json");
+        std::fs::write(&cfg, r#"{"theme":"dark"}"#).unwrap();
+        let agent = detect_agents(&home)
+            .into_iter()
+            .find(|a| a.agent == "devin")
+            .unwrap();
+        assert!(agent.supported && agent.present);
+        assert_eq!(install_for(&agent).unwrap(), "installed");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            text.contains("\"theme\": \"dark\""),
+            "user key preserved:\n{text}"
+        );
+        assert!(text.contains("agent-instructions --format droid"), "{text}");
+        assert_eq!(uninstall_for(&agent).unwrap(), "uninstalled");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(!text.contains("hashline session start --stdin"), "{text}");
+        assert!(text.contains("\"theme\": \"dark\""), "{text}");
+    }
+
+    #[test]
+    fn uninstall_preserves_coresident_user_hook_in_same_entry() {
+        let (_d, home) = tmp_home();
+        let cfg = home.join(".claude/settings.json");
+        std::fs::write(
+            &cfg,
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo mine"},{"type":"command","command":"hashline session start --stdin"}]}]}}"#,
+        )
+        .unwrap();
+        let agent = detect_agents(&home)
+            .into_iter()
+            .find(|a| a.agent == "claude-code")
+            .unwrap();
+        assert_eq!(uninstall_for(&agent).unwrap(), "uninstalled");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            text.contains("echo mine"),
+            "co-resident user hook must survive:\n{text}"
+        );
+        assert!(!text.contains("hashline session start --stdin"), "{text}");
+    }
+
+    #[test]
+    fn install_refuses_wrong_typed_hooks_value() {
+        let (_d, home) = tmp_home();
+        let cfg = home.join(".claude/settings.json");
+        std::fs::write(&cfg, r#"{"hooks":"user-string-not-object"}"#).unwrap();
+        let agent = detect_agents(&home)
+            .into_iter()
+            .find(|a| a.agent == "claude-code")
+            .unwrap();
+        assert!(
+            install_for(&agent).is_err(),
+            "must refuse to clobber user value"
+        );
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert_eq!(text, r#"{"hooks":"user-string-not-object"}"#);
     }
 }

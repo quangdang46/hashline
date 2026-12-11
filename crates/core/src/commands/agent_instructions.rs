@@ -28,6 +28,7 @@ fn hook_event_name(format: AgentHookFormat) -> &'static str {
     match format {
         AgentHookFormat::Claude => "UserPromptSubmit",
         AgentHookFormat::Gemini => "BeforeAgent",
+        AgentHookFormat::Droid => "UserPromptSubmit",
         AgentHookFormat::Plain => "UserPromptSubmit",
     }
 }
@@ -37,6 +38,7 @@ fn format_name(format: AgentHookFormat) -> &'static str {
         AgentHookFormat::Plain => "plain",
         AgentHookFormat::Claude => "claude",
         AgentHookFormat::Gemini => "gemini",
+        AgentHookFormat::Droid => "droid",
     }
 }
 
@@ -45,12 +47,14 @@ fn render(format: AgentHookFormat) -> serde_json::Value {
         AgentHookFormat::Plain => serde_json::json!({
             "instruction": INSTRUCTION,
         }),
-        AgentHookFormat::Claude | AgentHookFormat::Gemini => serde_json::json!({
-            "hookSpecificOutput": {
-                "hookEventName": hook_event_name(format),
-                "additionalContext": INSTRUCTION,
-            }
-        }),
+        AgentHookFormat::Claude | AgentHookFormat::Gemini | AgentHookFormat::Droid => {
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": hook_event_name(format),
+                    "additionalContext": INSTRUCTION,
+                }
+            })
+        }
     }
 }
 
@@ -79,7 +83,7 @@ pub fn run<W: Write, E: Write>(
             AgentHookFormat::Plain => {
                 writeln!(ctx.stdout(), "{INSTRUCTION}")?;
             }
-            AgentHookFormat::Claude | AgentHookFormat::Gemini => {
+            AgentHookFormat::Claude | AgentHookFormat::Gemini | AgentHookFormat::Droid => {
                 writeln!(ctx.stdout(), "{}", serde_json::to_string(&payload)?)?;
             }
         }
@@ -140,6 +144,17 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
         assert_eq!(v["instruction"], INSTRUCTION);
         assert_eq!(v["format"], "claude");
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"], INSTRUCTION);
+    }
+
+    #[test]
+    fn droid_shape_carries_additional_context() {
+        let out = run_cmd(AgentInstructionsCmd {
+            format: AgentHookFormat::Droid,
+            json: false,
+        });
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
         assert_eq!(v["hookSpecificOutput"]["additionalContext"], INSTRUCTION);
     }
 }
