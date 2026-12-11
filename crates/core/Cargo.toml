@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 description = "Hash-anchored line editing for AI coding agents. Library + CLI providing O(1) line addressing via 2-char xxh32 hashes, surgical edits with drift detection, and patch-safe text mutations."
 repository = "https://github.com/quangdang46/hashline"
-homepage = "https://github.com/quangdang46/hashline"
 documentation = "https://docs.rs/hashline"
 readme = "../../README.md"
 keywords = ["editing", "patch", "anchor", "hash", "agent"]

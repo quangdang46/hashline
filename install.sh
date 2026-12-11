@@ -125,11 +125,11 @@ while [ $# -gt 0 ]; do
             QUIET=1
             shift
             ;;
-        --uninstall)
         --no-hook)
             NO_HOOK=1
             shift
             ;;
+        --uninstall)
             UNINSTALL=1
             shift
             ;;

@@ -514,7 +514,7 @@ fn uninstall_json(agent: &DetectedAgent) -> Result<String, HashlineError> {
         if let Some(arr) = hooks.get_mut(event).and_then(|a| a.as_array_mut()) {
             let before = arr.len();
             arr.retain(|entry| {
-                let cmds_match = entry
+                entry
                     .get("hooks")
                     .and_then(|h| h.as_array())
                     .map(|hs| {
@@ -524,8 +524,7 @@ fn uninstall_json(agent: &DetectedAgent) -> Result<String, HashlineError> {
                                 .any(|m| h.get("command").and_then(|c| c.as_str()) == Some(*m))
                         })
                     })
-                    .unwrap_or(true);
-                cmds_match
+                    .unwrap_or(true)
             });
             if arr.len() != before {
                 changed = true;
