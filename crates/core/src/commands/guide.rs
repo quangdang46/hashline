@@ -227,10 +227,6 @@ pub fn run<W: Write, E: Write>(
       Find lines by substring or regex; prints N:hhhh anchors.
   hashline verify <file> N:hhhh ... [--json]
       Check anchors from an earlier read are still fresh.
-  hashline outline <file> [--json]
-      List top-level definitions with anchors (tree-sitter; Rust and
-      Python only). One `N:hhhh kind name` row per definition, in
-      document order; other languages fail with UNSUPPORTED_LANGUAGE.
 
 ──────────────────────  SNAPSHOTS  ───────────────────────
 

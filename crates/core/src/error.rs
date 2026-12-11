@@ -171,19 +171,6 @@ pub enum HashlineError {
     #[error("update failed: {message}")]
     UpdateFailed { message: String },
 
-    #[error(
-        "outline input '{path}' is too large to parse safely: {actual} {unit} (limit: {limit} {unit})"
-    )]
-    OutlineInputTooLarge {
-        path: String,
-        actual: usize,
-        limit: usize,
-        unit: &'static str,
-    },
-
-    #[error("outline does not support '{language}' files (only Rust and Python): {path}")]
-    UnsupportedLanguage { path: String, language: String },
-
     #[error("query '{query}' not found in {path}")]
     QueryNotFound { query: String, path: String },
 
@@ -346,12 +333,6 @@ impl HashlineError {
                 Some("rename the file to a supported extension or pass an explicit range instead")
             }
             HashlineError::InvalidPattern { .. } => Some("fix the pattern syntax and try again"),
-            HashlineError::OutlineInputTooLarge { .. } => Some(
-                "use `hashline read --anchor` for a focused view, or run on a smaller file region",
-            ),
-            HashlineError::UnsupportedLanguage { .. } => Some(
-                "rename the file to a supported extension (.rs or .py), or use `hashline read` / `hashline find-block` for other languages",
-            ),
             HashlineError::DiffHunkMismatch { .. } => {
                 Some("re-generate the diff from the current file and retry the command")
             }
@@ -526,7 +507,6 @@ impl HashlineError {
             | HashlineError::AmbiguousBlockLanguage { .. }
             | HashlineError::BlockUnresolved { .. } => "BLOCK_UNRESOLVED",
             HashlineError::BinaryFile { .. } => "BINARY_FILE",
-            HashlineError::UnsupportedLanguage { .. } => "UNSUPPORTED_LANGUAGE",
             HashlineError::InvalidUtf8 { .. } => "INVALID_UTF8",
             HashlineError::FileNotFound { .. } => "FILE_NOT_FOUND",
             HashlineError::MissingSnapshotTag { .. } => "MISSING_SNAPSHOT_TAG",
@@ -563,8 +543,6 @@ impl HashlineError {
             | HashlineError::UnbalancedBlock { .. }
             | HashlineError::AmbiguousBlockLanguage { .. }
             | HashlineError::InvalidPattern { .. }
-            | HashlineError::OutlineInputTooLarge { .. }
-            | HashlineError::UnsupportedLanguage { .. }
             | HashlineError::DiffHunkMismatch { .. }
             | HashlineError::DiffFileMismatch { .. }
             | HashlineError::TargetExists { .. }
@@ -650,14 +628,6 @@ mod tests {
             }
             .kind(),
             "BINARY_FILE"
-        );
-        assert_eq!(
-            HashlineError::UnsupportedLanguage {
-                path: "demo.js".into(),
-                language: "js".into()
-            }
-            .kind(),
-            "UNSUPPORTED_LANGUAGE"
         );
     }
 
@@ -880,10 +850,6 @@ mod tests {
             HashlineError::FileLocked {
                 path: "demo.txt".into(),
                 timeout: std::time::Duration::from_secs(5),
-            },
-            HashlineError::UnsupportedLanguage {
-                path: "demo.js".into(),
-                language: "js".into(),
             },
         ];
 

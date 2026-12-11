@@ -20,7 +20,6 @@ pub enum Commands {
     Read(ReadCmd),
     Search(SearchCmd),
     Verify(VerifyCmd),
-    Outline(OutlineCmd),
     Patch(PatchCmd),
     Write(WriteCmd),
     FindBlock(FindBlockCmd),
@@ -207,13 +206,6 @@ pub struct VerifyCmd {
     pub json: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
-#[command(about = "List definitions with anchors (tree-sitter; Rust, Python)")]
-pub struct OutlineCmd {
-    pub file: PathBuf,
-    #[arg(long)]
-    pub json: bool,
-}
 
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
 #[command(about = "Apply a hashline patch string to a file")]

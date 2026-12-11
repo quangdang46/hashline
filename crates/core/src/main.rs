@@ -480,7 +480,6 @@ fn daemon_route(command: &Commands) -> Option<(&'static str, Value)> {
         }
         Commands::Search(_) => None, // daemon has no search tool yet; run locally
         Commands::Verify(_) => None, // daemon has no verify tool yet; run locally
-        Commands::Outline(_) => None, // daemon has no outline tool; run locally
         // Durable snapshots live in the local snapshot dir; the daemon has
         // no snapshot tools yet — run locally.
         Commands::Snapshot(_) | Commands::Snapshots(_) | Commands::SnapshotRestore(_) => None,
@@ -1248,11 +1247,6 @@ mod tests {
         // unreachable!() and panicked when a daemon was reachable.
         let guide = Commands::Guide(hashline::cli::GuideCmd { json: false });
         assert!(daemon_route(&guide).is_none());
-        let outline = Commands::Outline(hashline::cli::OutlineCmd {
-            file: PathBuf::from("a.rs"),
-            json: false,
-        });
-        assert!(daemon_route(&outline).is_none());
     }
 
     // ---- HASHLINE_URL parsing (bd-env-vars-home-4j8) --------------------
