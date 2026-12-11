@@ -29,7 +29,6 @@ fn hash_read_json_10k_lines_stays_within_envelope() {
     );
 }
 
-
 #[test]
 fn verify_json_100_anchors_stays_within_envelope() {
     if std::env::var_os(PERF_ENV).is_none() {
