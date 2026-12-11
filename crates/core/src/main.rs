@@ -28,9 +28,12 @@ fn main() {
     debug!(command = command_name(&cli.command), "parsed CLI arguments");
     info!(command = command_name(&cli.command), "command started");
 
-    // Check HASHLINE_SOCKET / HASHLINE_URL for daemon routing (skip for
-    // serve, mcp, guide, and update commands to avoid routing loops,
-    // unsupported tools, and remote self-updates)
+    // Daemon routing (skip for serve, mcp, guide, and update commands to
+    // avoid routing loops, unsupported tools, and remote self-updates).
+    // Explicit HASHLINE_SOCKET / HASHLINE_URL win; with neither set, a
+    // daemon at the hardcoded default socket / HTTP port is used
+    // automatically — SessionStart hooks cannot export env vars into
+    // later one-shot CLI processes (bd-4knw).
     let should_route = !matches!(
         &cli.command,
         Commands::Serve(_)
@@ -54,44 +57,46 @@ fn main() {
 
     if let Some((tool_name, arguments)) = route {
         let no_fallback = hashline::config::env_flag("HASHLINE_NO_FALLBACK");
-        // Try HASHLINE_SOCKET first (Unix only)
-        #[cfg(unix)]
-        if let Some(socket_path) = get_socket_env() {
-            match route_via_socket(tool_name, &arguments, &socket_path) {
+        for candidate in daemon_candidates() {
+            let explicit = candidate.is_explicit();
+            let result = match &candidate {
+                #[cfg(unix)]
+                DaemonCandidate::Socket { path, .. } => {
+                    route_via_socket(tool_name, &arguments, path)
+                }
+                #[cfg(not(unix))]
+                DaemonCandidate::Socket { .. } => continue,
+                DaemonCandidate::Http { url, .. } => route_via_http(
+                    tool_name,
+                    &arguments,
+                    url,
+                    if explicit {
+                        DAEMON_CONNECT_TIMEOUT
+                    } else {
+                        IMPLICIT_DAEMON_CONNECT_TIMEOUT
+                    },
+                ),
+            };
+            match result {
                 Ok(exit_code) => {
                     std::process::exit(exit_code);
                 }
                 Err(RouteError::Connect(e)) => {
-                    if no_fallback {
+                    // HASHLINE_NO_FALLBACK only makes an explicitly
+                    // configured daemon mandatory. An implicit default
+                    // that is absent/stale must never change local
+                    // behavior or fail the command.
+                    if explicit && no_fallback {
                         eprintln!("hashline daemon error: {e}");
                         std::process::exit(1);
                     }
                     // Connection-level failure only: the daemon never saw
                     // the request, so local execution cannot double-apply
-                    // a mutation. Fall through to HASHLINE_URL / local.
+                    // a mutation. Try the next candidate, then local.
                 }
                 Err(RouteError::Fatal(e)) => {
                     // The request may already have been executed by the
                     // daemon — falling back could run the mutation twice.
-                    eprintln!("hashline daemon error: {e}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        // Try HASHLINE_URL for HTTP daemon
-        if let Some(url) = get_url_env() {
-            match route_via_http(tool_name, &arguments, &url) {
-                Ok(exit_code) => {
-                    std::process::exit(exit_code);
-                }
-                Err(RouteError::Connect(e)) => {
-                    if no_fallback {
-                        eprintln!("hashline daemon error: {e}");
-                        std::process::exit(1);
-                    }
-                    // Fall through to local execution
-                }
-                Err(RouteError::Fatal(e)) => {
                     eprintln!("hashline daemon error: {e}");
                     std::process::exit(1);
                 }
@@ -506,7 +511,42 @@ enum RouteError {
 /// Timeouts for daemon routing. Without them a wedged daemon hangs every
 /// CLI invocation indefinitely (a 21.5s connect stall was verified).
 const DAEMON_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Connect budget for an implicitly discovered default HTTP daemon.
+/// Localhost refusal is normally immediate; this only bounds a
+/// blackholed/filtered default port so automatic routing cannot stall
+/// an otherwise local command (same budget `session start` probes with).
+const IMPLICIT_DAEMON_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 const DAEMON_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One daemon endpoint a CLI command may route through, in try order.
+///
+/// `explicit` endpoints come from `HASHLINE_SOCKET` / `HASHLINE_URL` and
+/// keep their historical semantics (including `HASHLINE_NO_FALLBACK`).
+/// Implicit endpoints are the hardcoded defaults used when neither env
+/// var is set, so a daemon started by a SessionStart hook is found by
+/// later one-shot CLI calls without any exported env (bd-4knw).
+#[derive(Debug, PartialEq, Eq)]
+enum DaemonCandidate {
+    // Never constructed off Unix (no Unix-socket daemon there); the
+    // variant keeps candidate selection platform-independent.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Socket {
+        path: PathBuf,
+        explicit: bool,
+    },
+    Http {
+        url: String,
+        explicit: bool,
+    },
+}
+
+impl DaemonCandidate {
+    fn is_explicit(&self) -> bool {
+        match self {
+            Self::Socket { explicit, .. } | Self::Http { explicit, .. } => *explicit,
+        }
+    }
+}
 
 /// Get the daemon socket path from the HASHLINE_SOCKET env var.
 #[cfg(unix)]
@@ -517,6 +557,69 @@ fn get_socket_env() -> Option<PathBuf> {
 /// Get the daemon URL from the HASHLINE_URL env var.
 fn get_url_env() -> Option<String> {
     std::env::var("HASHLINE_URL").ok()
+}
+
+/// Pure candidate selection, split out for tests.
+///
+/// Any explicit env endpoint suppresses implicit discovery entirely:
+/// an explicitly configured (but unreachable) daemon must not silently
+/// reroute to a different default daemon. With no env endpoints, the
+/// default Unix socket is tried only when its file exists (never dial
+/// a path nobody created), then the default HTTP daemon — the mode
+/// `session start` uses by default on every platform. The HTTP probe
+/// only connects; it never binds or starts anything.
+fn select_daemon_candidates(
+    socket_env: Option<PathBuf>,
+    url_env: Option<String>,
+    default_socket: Option<PathBuf>,
+) -> Vec<DaemonCandidate> {
+    if socket_env.is_some() || url_env.is_some() {
+        let mut candidates = Vec::new();
+        if let Some(path) = socket_env {
+            candidates.push(DaemonCandidate::Socket {
+                path,
+                explicit: true,
+            });
+        }
+        if let Some(url) = url_env {
+            candidates.push(DaemonCandidate::Http {
+                url,
+                explicit: true,
+            });
+        }
+        return candidates;
+    }
+    let mut candidates = Vec::new();
+    if let Some(path) = default_socket {
+        candidates.push(DaemonCandidate::Socket {
+            path,
+            explicit: false,
+        });
+    }
+    candidates.push(DaemonCandidate::Http {
+        url: format!(
+            "http://127.0.0.1:{}",
+            hashline::commands::session::DEFAULT_HTTP_PORT
+        ),
+        explicit: false,
+    });
+    candidates
+}
+
+/// Resolve the daemon candidates for this process from env + defaults.
+fn daemon_candidates() -> Vec<DaemonCandidate> {
+    #[cfg(unix)]
+    let socket_env = get_socket_env();
+    #[cfg(not(unix))]
+    let socket_env = None;
+    #[cfg(unix)]
+    let default_socket = {
+        let path = hashline::commands::serve::default_daemon_socket();
+        path.exists().then_some(path)
+    };
+    #[cfg(not(unix))]
+    let default_socket = None;
+    select_daemon_candidates(socket_env, get_url_env(), default_socket)
 }
 
 /// Heuristic for daemon text that reports failure without the MCP
@@ -763,7 +866,7 @@ fn route_via_socket(
 /// mis-parse (previously `https://h` produced host `"https"` and
 /// `http://h:9999/path` reset the port to 17300).
 fn parse_daemon_url(url: &str) -> Result<(String, u16), String> {
-    const DEFAULT_PORT: u16 = 17300;
+    const DEFAULT_PORT: u16 = hashline::commands::session::DEFAULT_HTTP_PORT;
     let trimmed = url.trim();
     let rest = match trimmed.split_once("://") {
         Some((scheme, rest)) => {
@@ -814,8 +917,14 @@ fn parse_daemon_url(url: &str) -> Result<(String, u16), String> {
     }
 }
 
-/// Route a CLI command through an HTTP daemon.
-fn route_via_http(tool_name: &str, arguments: &Value, url: &str) -> Result<i32, RouteError> {
+/// Route a CLI command through an HTTP daemon. Client-side only: this
+/// connects to an already-running daemon, never binds or starts one.
+fn route_via_http(
+    tool_name: &str,
+    arguments: &Value,
+    url: &str,
+    connect_timeout: std::time::Duration,
+) -> Result<i32, RouteError> {
     // Parse URL to get host and port. A malformed HASHLINE_URL is a
     // configuration problem, not a daemon failure — classify as Connect
     // so the caller may fall back to local execution.
@@ -832,7 +941,7 @@ fn route_via_http(tool_name: &str, arguments: &Value, url: &str) -> Result<i32, 
     let mut stream = None;
     let mut last_err = String::new();
     for sock_addr in addrs {
-        match std::net::TcpStream::connect_timeout(&sock_addr, DAEMON_CONNECT_TIMEOUT) {
+        match std::net::TcpStream::connect_timeout(&sock_addr, connect_timeout) {
             Ok(s) => {
                 stream = Some(s);
                 break;
@@ -923,9 +1032,9 @@ fn route_via_http(tool_name: &str, arguments: &Value, url: &str) -> Result<i32, 
 #[cfg(test)]
 mod tests {
     use super::{
-        daemon_route, daemon_text_is_error, default_log_path, emit_daemon_response,
-        emit_daemon_result, emit_structured_daemon_content, is_legacy_daemon_envelope,
-        parse_daemon_url, run, tracing_filter,
+        DaemonCandidate, daemon_route, daemon_text_is_error, default_log_path,
+        emit_daemon_response, emit_daemon_result, emit_structured_daemon_content,
+        is_legacy_daemon_envelope, parse_daemon_url, run, select_daemon_candidates, tracing_filter,
     };
     use hashline::cli::{
         Cli, Commands, FindBlockCmd, PatchCmd, ReadCmd, RemoveCmd, RenameCmd, WriteCmd,
@@ -976,6 +1085,89 @@ mod tests {
     fn default_log_path_is_under_hashline_home_dir() {
         let path = default_log_path(PathBuf::from("/tmp/test-home"));
         assert_eq!(path, PathBuf::from("/tmp/test-home/.hashline/hashline.log"));
+    }
+
+    // ---- Default daemon discovery (bd-4knw) ------------------------------
+    //
+    // SessionStart hooks cannot export HASHLINE_SOCKET/HASHLINE_URL into
+    // later one-shot CLI processes, so with neither env var set the CLI
+    // must find a daemon at the hardcoded defaults on its own.
+
+    #[test]
+    fn explicit_env_endpoints_suppress_implicit_defaults() {
+        // Env wins: no implicit default is appended, so an unreachable
+        // explicit daemon cannot silently reroute to a different one.
+        let candidates = select_daemon_candidates(
+            Some(PathBuf::from("/tmp/custom.sock")),
+            None,
+            Some(PathBuf::from("/home/u/.hashline/daemon.sock")),
+        );
+        assert_eq!(
+            candidates,
+            vec![DaemonCandidate::Socket {
+                path: PathBuf::from("/tmp/custom.sock"),
+                explicit: true,
+            }]
+        );
+
+        let candidates = select_daemon_candidates(
+            None,
+            Some("http://127.0.0.1:9999".to_string()),
+            Some(PathBuf::from("/home/u/.hashline/daemon.sock")),
+        );
+        assert_eq!(
+            candidates,
+            vec![DaemonCandidate::Http {
+                url: "http://127.0.0.1:9999".to_string(),
+                explicit: true,
+            }]
+        );
+
+        // Both set: historical order, socket first.
+        let candidates = select_daemon_candidates(
+            Some(PathBuf::from("/tmp/custom.sock")),
+            Some("http://127.0.0.1:9999".to_string()),
+            None,
+        );
+        assert_eq!(candidates.len(), 2);
+        assert!(matches!(candidates[0], DaemonCandidate::Socket { .. }));
+        assert!(matches!(candidates[1], DaemonCandidate::Http { .. }));
+    }
+
+    #[test]
+    fn no_env_tries_existing_default_socket_then_default_http() {
+        let candidates = select_daemon_candidates(
+            None,
+            None,
+            Some(PathBuf::from("/home/u/.hashline/daemon.sock")),
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                DaemonCandidate::Socket {
+                    path: PathBuf::from("/home/u/.hashline/daemon.sock"),
+                    explicit: false,
+                },
+                DaemonCandidate::Http {
+                    url: "http://127.0.0.1:17300".to_string(),
+                    explicit: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn no_env_no_socket_file_tries_only_default_http() {
+        // The default socket is only dialed when its file exists; the
+        // HTTP default (session start's default mode) is still probed.
+        let candidates = select_daemon_candidates(None, None, None);
+        assert_eq!(
+            candidates,
+            vec![DaemonCandidate::Http {
+                url: "http://127.0.0.1:17300".to_string(),
+                explicit: false,
+            }]
+        );
     }
 
     #[test]

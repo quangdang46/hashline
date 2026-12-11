@@ -299,6 +299,7 @@ hashline session gc      [--json]     # drop expired leases (also run by every `
 - **`--stdin`**: reads the hook JSON (`session_id`, `cwd`) that Claude Code and Codex pass on stdin; `GEMINI_SESSION_ID` is honored too. In this mode a failure never breaks the host agent.
 - **Never a source of truth**: the filesystem is. A stale lease can only cost cache hits, never apply an edit against the wrong content. Worktrees do not share entries (cache keys are canonical absolute paths).
 - Leases live in `~/.hashline/sessions/` (override: `HASHLINE_SESSION_DIR`). `--daemon http` (default) starts `hashline serve --http` if the port is not already answering; use `--daemon none` for lease-only.
+- **Routing is automatic**: once a daemon is running at the default socket (`~/.hashline/daemon.sock`, when the file exists) or the default HTTP port (`127.0.0.1:17300`), later one-shot CLI calls (`read`, `patch`, …) route through it with no env vars to export — hooks cannot export into later processes, so nothing needs configuring. `HASHLINE_SOCKET` / `HASHLINE_URL` remain as overrides for non-default endpoints (setting either disables default discovery). If no daemon is running — or the default socket file is stale — commands simply run locally, unchanged.
 
 Claude Code / Codex (`~/.claude/settings.json`, `.codex/hooks.json`):
 
@@ -402,7 +403,7 @@ INS.POST 2:
 
 **Does `hashline` work with Claude Code's built-in tools?** Yes — `hashline mcp` exposes a stdio MCP server (newline-delimited or `Content-Length` framed input; responses are newline-delimited) with 8 tools (`read`, `patch`, `write`, `find_block`, `search`, `verify`, `remove_file`, `rename_file`) and file resources (`hashline://file/<path>` URIs via `resources/list` + `resources/read`) that any MCP-capable agent can call, plus `prompts/list` + `prompts/get`, request cancellation (`notifications/cancelled`), progress notifications for long operations, and roots support (`roots/list`, scoping `resources/list` to the client's workspace roots). The install script auto-configures it.
 
-**Can I use `hashline` as a daemon?** Yes — `hashline serve` runs a background daemon that accepts JSON-RPC over Unix socket (default: `~/.hashline/daemon.sock`) or HTTP (`--http 17300`). Set `HASHLINE_URL` to route CLI calls through it.
+**Can I use `hashline` as a daemon?** Yes — `hashline serve` runs a background daemon that accepts JSON-RPC over Unix socket (default: `~/.hashline/daemon.sock`) or HTTP (`--http 17300`). CLI calls route through a daemon at those defaults automatically; set `HASHLINE_SOCKET` / `HASHLINE_URL` only to point at a non-default endpoint.
 
 **Is it fast?** Yes — measured on `hashline 0.9.23` (Windows, release build): startup ~8 ms, `read` of a 500k-line file ~170 ms, single-line `patch` ~400 ms, `patch --dry-run` on 500k lines ~355 ms with bounded memory (no diff blowup). Full numbers and reproduction steps: `bench-results/bench-2026-11-09.md` via `scripts/bench-features.sh`. These are pre-#134 baseline numbers (v0.9.23, Nov 2026) — the windowed-hashing, load, and streaming patch fast-paths landed since then change patch timings, and no fresh benchmark has been published yet. Anchor resolution itself is microseconds — file I/O dominates at scale, not hashing.
 
