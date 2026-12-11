@@ -185,7 +185,7 @@ PUT @tmp <12
 | `--check` | `update` | Only compare installed vs latest release; do not install |
 | `--version <v>` | `update` | Install a specific release version instead of the latest |
 
-**Environment variables** (boolean toggles take a truthy value — `1`, `true`, `yes`, `on`; unset, empty, `0`, or `false` mean off): `HASHLINE_RETURN_ANCHORS=1` (same as `--emit-anchors`), `HASHLINE_URL=http://host:17300` / `HASHLINE_SOCKET=~/.hashline/daemon.sock` (route CLI calls to a running daemon; `HASHLINE_URL` accepts `http(s)://host[:port][/path]` or bare `host[:port]`, default port 17300), `HASHLINE_NO_UPDATE_CHECK=1` (disable update notice), `HASHLINE_RELEASES_BASE_URL` (mirror/test override for release lookups), `HASHLINE_NO_FALLBACK=1` (do not fall back to local execution when the daemon is unreachable), `HASHLINE_LOG` / `HASHLINE_LOG_PATH` / `HASHLINE_LOG_MAX_BYTES` (tracing filter / log file path / rotation cap). State lives in `~/.hashline/` resolved via `USERPROFILE`→`HOME` on Windows, `HOME`→`USERPROFILE` elsewhere.
+**Environment variables** (boolean toggles take a truthy value — `1`, `true`, `yes`, `on`; unset, empty, `0`, or `false` mean off): `HASHLINE_RETURN_ANCHORS=1` (same as `--emit-anchors`), `HASHLINE_URL=http://host:17300` / `HASHLINE_SOCKET=~/.hashline/daemon.sock` (override the daemon endpoint CLI calls route to; normally unnecessary — with neither set, a daemon at the default socket `~/.hashline/daemon.sock` when the file exists, else `127.0.0.1:17300`, is used automatically, and no daemon means local execution; setting either disables default discovery; `HASHLINE_URL` accepts `http(s)://host[:port][/path]` or bare `host[:port]`, default port 17300), `HASHLINE_NO_UPDATE_CHECK=1` (disable update notice), `HASHLINE_RELEASES_BASE_URL` (mirror/test override for release lookups), `HASHLINE_NO_FALLBACK=1` (do not fall back to local execution when an explicitly configured `HASHLINE_SOCKET`/`HASHLINE_URL` daemon is unreachable; implicit default discovery always falls back), `HASHLINE_LOG` / `HASHLINE_LOG_PATH` / `HASHLINE_LOG_MAX_BYTES` (tracing filter / log file path / rotation cap). State lives in `~/.hashline/` resolved via `USERPROFILE`→`HOME` on Windows, `HOME`→`USERPROFILE` elsewhere.
 
 ### Self-Update
 
@@ -296,7 +296,7 @@ Note the two line-entry shapes: `changed[]` entries use `{"type","line","hash","
 
 ### MCP Server
 
-`hashline mcp` runs a stdio JSON-RPC MCP server exposing exactly 6 tools: `read`, `patch`, `write`, `find_block`, `remove_file`, `rename_file`. The `initialize` handshake returns `instructions` with the authoritative usage rules (read→patch→verify, `return_updated_anchors` for chaining). There are no other MCP tools — do not call `ensure_project`, `send_message`, or similar; they do not exist here. (There is no `--proxy-to-daemon` flag; CLI commands reach a daemon via `HASHLINE_URL`/`HASHLINE_SOCKET` instead.)
+`hashline mcp` runs a stdio JSON-RPC MCP server exposing exactly 6 tools: `read`, `patch`, `write`, `find_block`, `remove_file`, `rename_file`. The `initialize` handshake returns `instructions` with the authoritative usage rules (read→patch→verify, `return_updated_anchors` for chaining). There are no other MCP tools — do not call `ensure_project`, `send_message`, or similar; they do not exist here. (There is no `--proxy-to-daemon` flag; CLI commands reach a running default daemon automatically, with `HASHLINE_URL`/`HASHLINE_SOCKET` as endpoint overrides.)
 
 ### Rules for Agents (MANDATORY)
 

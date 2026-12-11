@@ -330,9 +330,11 @@ fn run_start<W: Write, E: Write>(
         if gc_removed > 0 {
             writeln!(ctx.stdout(), "gc_removed={gc_removed}")?;
         }
-        // Shell-friendly exports so a SessionStart hook can `eval` them
-        // (or an agent harness can parse them) to route later one-shot
-        // CLI calls through the shared daemon.
+        // Shell-friendly exports for harnesses that parse them. Routing
+        // to a default daemon is automatic (bd-4knw), so the socket/URL
+        // exports are only needed for a non-default endpoint (e.g.
+        // `session start --port`); the session/workspace exports let a
+        // later hook adopt the same lease.
         writeln!(
             ctx.stdout(),
             "export HASHLINE_SESSION_ID={}",

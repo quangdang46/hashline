@@ -231,13 +231,17 @@ pub fn run<W: Write, E: Write>(
 
 ──────────────────────  DAEMON MODE  ──────────────────────────
 
-  # Start daemon:
+  # Start daemon (HTTP default port, or Unix socket with no flag):
   hashline serve --http 17300
-  HASHLINE_URL=http://127.0.0.1:17300 hashline read src/file
-
-  # Unix socket (default):
   hashline serve
-  HASHLINE_SOCKET=~/.hashline/daemon.sock hashline read src/file
+
+  # Routing is automatic once a daemon is running at the default
+  # socket (~/.hashline/daemon.sock) or 127.0.0.1:17300 — no env
+  # vars to export. With no daemon, commands run locally.
+  hashline read src/file
+
+  # HASHLINE_SOCKET / HASHLINE_URL only override the endpoint:
+  HASHLINE_URL=http://127.0.0.1:9999 hashline read src/file
 
   # Detach to background:
   hashline serve --http 17300 --detach

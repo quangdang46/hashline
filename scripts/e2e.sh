@@ -1364,6 +1364,37 @@ case_serve_unix_socket() {
 via-daemon"
 }
 
+case_serve_default_socket_routing() {
+    # bd-4knw: no HASHLINE_SOCKET/HASHLINE_URL — a daemon at the default
+    # ~/.hashline/daemon.sock is found automatically; a stale socket
+    # file falls through to local execution.
+    local home="$WORK/home"
+    mkdir -p "$home"
+    local sock="$home/.hashline/daemon.sock"
+    HOME="$home" "$HASHLINE" serve >/dev/null 2>&1 &
+    local pid=$!
+    local i
+    for i in $(seq 1 50); do [ -S "$sock" ] && break; sleep 0.1; done
+    if [ ! -S "$sock" ]; then kill "$pid" 2>/dev/null; _fail "default serve socket never appeared"; return; fi
+    mk s.txt "daemon"
+    OUT=$(env -u HASHLINE_SOCKET -u HASHLINE_URL HOME="$home" "$HASHLINE" patch "$WORK/s.txt" "INS.TAIL:
++via-default-daemon" 2>&1)
+    local rc=$?
+    kill "$pid" 2>/dev/null
+    for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    assert_exit "default-socket routed patch exits 0" 0 $rc
+    assert_file "default-socket routed patch content" "$WORK/s.txt" "daemon
+via-default-daemon"
+    # Stale socket file (bound then closed, nobody listening): local.
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$sock" 2>/dev/null
+        OUT=$(env -u HASHLINE_SOCKET -u HASHLINE_URL HOME="$home" "$HASHLINE" read "$WORK/s.txt" 2>&1)
+        assert_exit "stale default socket read exits 0" 0 $?
+        assert_contains "stale default socket falls through to local" "$OUT" "via-default-daemon"
+    fi
+}
+
 # ═════════════════════════════════════════════════════════════════════
 # MCP remaining tools + env opt-in
 # ═════════════════════════════════════════════════════════════════════
@@ -1681,6 +1712,7 @@ t "remove: directory refused"            case_remove_directory_refused
 t "rename: --force and parent dirs"      case_rename_force_and_parents
 t "update: --check --json"               case_update_check_json
 t "serve: unix socket roundtrip"         case_serve_unix_socket
+t "serve: default socket routing"        case_serve_default_socket_routing
 t "env: HASHLINE_RETURN_ANCHORS"         case_env_return_anchors
 
 # ═════════════════════════════════════════════════════════════════════
