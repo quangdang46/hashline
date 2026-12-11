@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::Write;
 use std::path::Path;
 
@@ -74,7 +75,6 @@ pub fn run<W: Write, E: Write>(
     let _patch_lock = crate::commands::file_lock::acquire_if_requested(&cmd.file, cmd.lock)?;
 
     let fc = FileContent::load(&cmd.file)?;
-    let text = &fc.normalized;
     // Structured JSON input (refs #133) lowers to the same `Edit`s as the
     // text DSL, so everything downstream — strict gate, streaming
     // fast-path, applier, output — is shared. File ops and abort markers
@@ -173,11 +173,7 @@ pub fn run<W: Write, E: Write>(
         }
     }
 
-    // Split on newlines. Drop the trailing empty segment that split('\n')
-    // produces when a file ends with '\n' — we add it back on join.
-    let mut lines: Vec<String> = split_normalized(text);
     let had_trailing_newline = fc.trailing_newline;
-    let orig_line_count = lines.len();
 
     // Per-line short hashes are only read when an edit carries an
     // `expected_hash` (`N:hh` anchors); bare `N` anchors never consult them.
@@ -190,21 +186,34 @@ pub fn run<W: Write, E: Write>(
     };
     // Dry-run only needs the applied lines for `format_diff` — skip the
     // changeset diff, result-file hash, and anchor listing entirely.
-    let changeset = if cmd.dry_run {
-        apply_edits(&mut lines, &entries, &cmd.file, &edits)?;
-        None
+    // Borrow the original lines from `entries` instead of splitting the
+    // text into a second owned copy: the applier's output rows are
+    // `Cow`s that borrow surviving original lines and only own payload
+    // text, so the normal path pays one owned copy of the file
+    // (`entries`), not three (split + entries + applier clone).
+    let orig_line_count = visible_entry_count(&entries);
+    let orig: Vec<Cow<'_, str>> = entries[..orig_line_count]
+        .iter()
+        .map(|e| Cow::Borrowed(e.content.as_str()))
+        .collect();
+    let (lines, changeset) = if cmd.dry_run {
+        (
+            apply_edits_cow(orig, &entries, &cmd.file, &edits, &mut Clipboard::default())?,
+            None,
+        )
     } else {
         // Count unique high-level operations (each has a distinct line_num).
         let op_count = count_operations(&edits);
-        Some(apply_edits_tracked(
-            &mut lines,
+        let (lines, changeset) = apply_edits_tracked_cow(
+            orig,
             &entries,
             &cmd.file,
             &edits,
             op_count,
             had_trailing_newline,
             emit_anchors,
-        )?)
+        )?;
+        (lines, Some(changeset))
     };
 
     // Deleting the final unterminated line leaves the previous line
@@ -216,13 +225,7 @@ pub fn run<W: Write, E: Write>(
         had_trailing_newline,
         !lines.is_empty(),
     );
-    let result = if trailing_newline && !lines.is_empty() {
-        lines.join("\n") + "\n"
-    } else if lines.is_empty() {
-        String::new()
-    } else {
-        lines.join("\n")
-    };
+    let result = join_cow_lines(&lines, trailing_newline);
     // `fc.newline` was detected by `FileContent::load` — reuse it rather
     // than re-scanning the whole raw text for the dominant ending.
     let line_ending = fc.newline.to_line_ending();
@@ -306,7 +309,7 @@ fn render_patch_output<W: Write, E: Write>(
     cmd: &PatchCmd,
     changeset: &ChangeSet,
     emit_anchors: bool,
-    lines: Option<&[String]>,
+    lines: Option<&[Cow<'_, str>]>,
 ) -> Result<(), HashlineError> {
     // Render output based on output mode.
     match ctx.output_mode() {
@@ -364,7 +367,7 @@ fn render_patch_output<W: Write, E: Write>(
             // normalized lines, hashed the same way.
             let reloaded;
             let visible: Vec<&str> = match lines {
-                Some(lines) => lines.iter().map(|s| s.as_str()).collect(),
+                Some(lines) => lines.iter().map(|s| s.as_ref()).collect(),
                 None => {
                     reloaded = crate::document::FileContent::load(&cmd.file)?;
                     let all = reloaded.lines();
@@ -908,16 +911,49 @@ pub fn effective_trailing_newline(
     })
 }
 
+#[cfg(test)]
 fn split_normalized(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
-    let mut parts: Vec<&str> = text.split('\n').collect();
+    let mut parts: Vec<String> = text.split('\n').map(|s| s.to_string()).collect();
     // Drop trailing empty from split when file ends with '\n'
-    if text.ends_with('\n') && parts.last() == Some(&"") {
+    if text.ends_with('\n') && parts.last().is_some_and(|s| s.is_empty()) {
         parts.pop();
     }
-    parts.iter().map(|s| s.to_string()).collect()
+    parts
+}
+
+/// Number of visible lines in an entries snapshot: `entries` may carry
+/// a phantom trailing empty entry (from `split('\n')` on a
+/// newline-terminated text) that is not a real line.
+fn visible_entry_count(entries: &[crate::document::LineEntry]) -> usize {
+    let n = entries.len();
+    if n > 0 && entries[n - 1].content.is_empty() {
+        n - 1
+    } else {
+        n
+    }
+}
+
+/// Join result rows into the final text in one allocation.
+fn join_cow_lines(lines: &[Cow<'_, str>], trailing_newline: bool) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let cap: usize =
+        lines.iter().map(|l| l.len() + 1).sum::<usize>() + usize::from(trailing_newline);
+    let mut out = String::with_capacity(cap);
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if trailing_newline {
+        out.push('\n');
+    }
+    out
 }
 
 /// Pure adapter: apply `edits` to `text` and return an [`ApplyResult`].
@@ -934,8 +970,6 @@ pub fn apply_edits_pure(
     edits: &[Edit],
     path: &Path,
 ) -> Result<crate::types::ApplyResult, HashlineError> {
-    let mut lines: Vec<String> = split_normalized(text);
-    let orig_line_count = lines.len();
     // Build entries exactly like `FileContent::lines_with_hashes`: keep the
     // phantom trailing empty segment (`text.split('\n')` without the
     // `split_normalized` drop). The applier derives `visible_lines` by
@@ -957,7 +991,12 @@ pub fn apply_edits_pure(
             .collect()
     };
 
-    apply_edits(&mut lines, &entries, path, edits)?;
+    let orig_line_count = visible_entry_count(&entries);
+    let orig: Vec<Cow<'_, str>> = entries[..orig_line_count]
+        .iter()
+        .map(|e| Cow::Borrowed(e.content.as_str()))
+        .collect();
+    let lines = apply_edits_cow(orig, &entries, path, edits, &mut Clipboard::default())?;
 
     let trailing_newline = effective_trailing_newline(
         edits,
@@ -965,13 +1004,7 @@ pub fn apply_edits_pure(
         text.ends_with('\n'),
         !lines.is_empty(),
     );
-    let result = if trailing_newline && !lines.is_empty() {
-        lines.join("\n") + "\n"
-    } else if lines.is_empty() {
-        String::new()
-    } else {
-        lines.join("\n")
-    };
+    let result = join_cow_lines(&lines, trailing_newline);
 
     // Surface apply-time warnings (boundary-echo repairs, delimiter notes)
     // and the first changed line instead of dropping them — recovery
@@ -1069,21 +1102,47 @@ pub fn apply_edits_tracked(
     trailing_newline: bool,
     want_anchors: bool,
 ) -> Result<ChangeSet, HashlineError> {
-    let orig_line_count = lines.len();
-    apply_edits(lines, entries, path, edits)?;
+    let orig: Vec<Cow<'_, str>> = lines.iter().map(|l| Cow::Borrowed(l.as_str())).collect();
+    let (out, changeset) = apply_edits_tracked_cow(
+        orig,
+        entries,
+        path,
+        edits,
+        edits_count,
+        trailing_newline,
+        want_anchors,
+    )?;
+    *lines = out.into_iter().map(Cow::into_owned).collect();
+    Ok(changeset)
+}
+
+/// [`apply_edits_tracked`] over borrowed original rows: surviving
+/// original lines stay `Cow::Borrowed` into the caller's snapshot, so
+/// no per-line `String` is allocated for untouched content.
+fn apply_edits_tracked_cow<'a>(
+    orig: Vec<Cow<'a, str>>,
+    entries: &'a [crate::document::LineEntry],
+    path: &Path,
+    edits: &'a [Edit],
+    edits_count: usize,
+    trailing_newline: bool,
+    want_anchors: bool,
+) -> Result<(Vec<Cow<'a, str>>, ChangeSet), HashlineError> {
+    let orig_line_count = orig.len();
+    let lines = apply_edits_cow(orig, entries, path, edits, &mut Clipboard::default())?;
     // Same trailing-newline promotion the caller's join uses — the
     // changeset's result-file hash must match what lands on disk.
     let trailing_newline =
         effective_trailing_newline(edits, orig_line_count, trailing_newline, !lines.is_empty());
     let changeset = compute_changeset(
         entries,
-        lines,
+        &lines,
         edits_count,
         path,
         trailing_newline,
         want_anchors,
     );
-    Ok(changeset)
+    Ok((lines, changeset))
 }
 
 /// Compute a [`ChangeSet`] by comparing original entries against the final lines.
@@ -1105,7 +1164,7 @@ pub fn apply_edits_tracked(
 /// an untouched neighbour as inserted.
 fn compute_changeset(
     entries: &[crate::document::LineEntry],
-    final_lines: &[String],
+    final_lines: &[Cow<'_, str>],
     edits_count: usize,
     _path: &Path,
     trailing_newline: bool,
@@ -1129,7 +1188,7 @@ fn compute_changeset(
         .collect();
 
     let old_lines: Vec<&str> = visible_entries.iter().map(|e| e.content.as_str()).collect();
-    let new_lines: Vec<&str> = final_lines.iter().map(|s| s.as_str()).collect();
+    let new_lines: Vec<&str> = final_lines.iter().map(|s| s.as_ref()).collect();
 
     // A patch normally touches a small region, so the LCS table stays tiny.
     // The budget is generous enough to align a few thousand rewritten lines
@@ -1229,13 +1288,7 @@ fn compute_changeset(
     // resulting file: the trailing newline is preserved only when the
     // original had one. The old code always appended '\n', so the reported
     // `path#hash` was stale for no-trailing-newline files.
-    let final_text = if final_lines.is_empty() {
-        String::new()
-    } else if trailing_newline {
-        final_lines.join("\n") + "\n"
-    } else {
-        final_lines.join("\n")
-    };
+    let final_text = join_cow_lines(final_lines, trailing_newline);
     let file_hash = compute_file_hash(&final_text);
 
     // Full fresh anchor listing (issue #119): every result line with its new
@@ -1249,8 +1302,11 @@ fn compute_changeset(
             .enumerate()
             .map(|(i, content)| ChangedLine {
                 line: i + 1,
-                hash: crate::hash::format_short_hash16(short_hash_value16_indexed(content, i + 1)),
-                content: content.clone(),
+                hash: crate::hash::format_short_hash16(short_hash_value16_indexed(
+                    content.as_ref(),
+                    i + 1,
+                )),
+                content: content.as_ref().to_string(),
             })
             .collect()
     } else {
@@ -1444,19 +1500,35 @@ pub fn apply_edits_with_clipboard(
     edits: &[Edit],
     clipboard: &mut Clipboard,
 ) -> Result<(), HashlineError> {
+    // Borrow the original rows; `lines` is only overwritten on success,
+    // so on any error it still holds the original buffer, matching the
+    // contract callers rely on.
+    let orig: Vec<Cow<'_, str>> = lines.iter().map(|l| Cow::Borrowed(l.as_str())).collect();
+    let out = apply_edits_cow(orig, entries, path, edits, clipboard)?;
+    *lines = out.into_iter().map(Cow::into_owned).collect();
+    Ok(())
+}
+
+/// Core applier over borrowed original rows. Surviving original lines
+/// are moved through as `Cow::Borrowed` (no per-line allocation);
+/// payload rows borrow from `edits`; only `CUT`/`PUT` clipboard text
+/// and boundary-echo-repaired payloads are owned.
+fn apply_edits_cow<'a>(
+    mut orig: Vec<Cow<'a, str>>,
+    entries: &'a [crate::document::LineEntry],
+    path: &Path,
+    edits: &'a [Edit],
+    clipboard: &mut Clipboard,
+) -> Result<Vec<Cow<'a, str>>, HashlineError> {
     // entries may include a trailing empty line (from split('\n') on files
     // with trailing newlines) that is not displayed by `read`.  We use the
     // visible line count for anchor validation so that users cannot target
     // invisible lines (Bug #102).
-    let visible_lines = {
-        let n = entries.len();
-        if n > 0 && entries[n - 1].content.is_empty() {
-            n - 1
-        } else {
-            n
-        }
-    };
+    let visible_lines = visible_entry_count(entries);
     let mut i = 0;
+    // One span resolver for the whole patch: its whole-file brace scan
+    // is cached, so N block ops cost one scan, not N.
+    let span_resolver = crate::builtin_resolver::SpanResolver::new(entries, path);
 
     // ---- gap-based position model -----------------------------------------
     //
@@ -1483,17 +1555,14 @@ pub fn apply_edits_with_clipboard(
     // occupies the removed lines' content slot. Keeping it separate means
     // `INS.PRE N` always lands before a `SWAP N` replacement and `INS.POST N`
     // always after it, regardless of the order the ops appear in the patch.
-    // `lines` is only overwritten on success — on any error it still holds
-    // the original buffer, matching the pre-rewrite contract callers rely on.
-    let mut orig: Vec<String> = lines.clone();
     let orig_len = orig.len();
     let n = entries.len();
     let mut deleted: Vec<bool> = vec![false; orig_len]; // 0-indexed by original line
-    let mut gaps: Vec<Vec<String>> = vec![Vec::new(); orig_len + 1];
+    let mut gaps: Vec<Vec<Cow<'a, str>>> = vec![Vec::new(); orig_len + 1];
     // Replacement payload per original line (SWAP / SWAP.BLK). `deleted[i]`
     // is still true for these lines — the payload is emitted in the content
     // slot, not in a gap.
-    let mut payload_at: Vec<Option<Vec<String>>> = vec![None; orig_len];
+    let mut payload_at: Vec<Option<Vec<Cow<'a, str>>>> = vec![None; orig_len];
 
     /// Record an overlap rejection: a second op tried to remove an
     /// original line an earlier op already removed. Previously this was a
@@ -1669,9 +1738,11 @@ pub fn apply_edits_with_clipboard(
                 // (so `INS.PRE N` still lands before the replacement) and
                 // before the gap following it (`INS.POST N` lands after).
                 if num_new > 0 {
+                    let rows: Vec<Cow<'a, str>> =
+                        replacement_texts.into_iter().map(Cow::Owned).collect();
                     match sorted_dels.first() {
-                        Some(&first) => payload_at[first - 1] = Some(replacement_texts),
-                        None => gaps[anchor_line.saturating_sub(1)].extend(replacement_texts),
+                        Some(&first) => payload_at[first - 1] = Some(rows),
+                        None => gaps[anchor_line.saturating_sub(1)].extend(rows),
                     }
                 }
 
@@ -1806,7 +1877,7 @@ pub fn apply_edits_with_clipboard(
                     Cursor::Bof => 0,
                     Cursor::Eof => orig_len,
                 };
-                gaps[gap_idx].push(text.clone());
+                gaps[gap_idx].push(Cow::Borrowed(text.as_str()));
 
                 i += 1;
             }
@@ -1920,7 +1991,7 @@ pub fn apply_edits_with_clipboard(
                         });
                     }
                 };
-                gaps[gap_idx].extend(captured);
+                gaps[gap_idx].extend(captured.into_iter().map(Cow::Owned));
 
                 i += 1;
             }
@@ -1976,9 +2047,9 @@ pub fn apply_edits_with_clipboard(
                 // fail-closed, a block op whose resolved span overlaps lines
                 // an earlier op already removed is rejected outright rather
                 // than silently retargeting a neighbouring block.
-                let (orig_block_start, orig_block_end) =
-                    crate::builtin_resolver::resolve_span(entries, anchor_index, path)
-                        .ok_or(HashlineError::UnbalancedBlock { line_no })?;
+                let (orig_block_start, orig_block_end) = span_resolver
+                    .resolve(anchor_index)
+                    .ok_or(HashlineError::UnbalancedBlock { line_no })?;
 
                 // Convert the 0-based inclusive span over `entries` to 1-based
                 // original line numbers, clamped to real lines (`orig_len`).
@@ -2059,18 +2130,25 @@ pub fn apply_edits_with_clipboard(
                         for dl in start_l..=end_l {
                             deleted[dl - 1] = true;
                         }
-                        payload_at[start_l - 1] =
-                            Some(effective_payloads.unwrap_or_else(|| payloads.clone()));
+                        payload_at[start_l - 1] = Some(
+                            effective_payloads
+                                .map(|p| p.into_iter().map(Cow::Owned).collect())
+                                .unwrap_or_else(|| {
+                                    payloads.iter().map(|p| Cow::Borrowed(p.as_str())).collect()
+                                }),
+                        );
                     }
                     Some(BlockMode::InsertAfter) => {
                         // INS.BLK.POST N: insert after the last line of the
                         // block → the gap following original line `end_l`.
-                        gaps[end_l.min(orig_len)].extend(payloads.iter().cloned());
+                        gaps[end_l.min(orig_len)]
+                            .extend(payloads.iter().map(|p| Cow::Borrowed(p.as_str())));
                     }
                     Some(BlockMode::InsertBefore) => {
                         // INS.BLK.PRE N: insert before the first line of the
                         // block → the gap preceding original line `start_l`.
-                        gaps[start_l - 1].extend(payloads.iter().cloned());
+                        gaps[start_l - 1]
+                            .extend(payloads.iter().map(|p| Cow::Borrowed(p.as_str())));
                     }
                 }
 
@@ -2082,7 +2160,7 @@ pub fn apply_edits_with_clipboard(
     // ---- rebuild the live buffer ------------------------------------------
     // gap[0], then per original line: content slot (original text, SWAP
     // payload, or nothing when deleted) followed by that line's trailing gap.
-    let mut out: Vec<String> = std::mem::take(&mut gaps[0]);
+    let mut out: Vec<Cow<'a, str>> = std::mem::take(&mut gaps[0]);
     for idx in 0..orig_len {
         if !deleted[idx] {
             out.push(std::mem::take(&mut orig[idx]));
@@ -2091,8 +2169,7 @@ pub fn apply_edits_with_clipboard(
         }
         out.append(&mut gaps[idx + 1]);
     }
-    *lines = out;
-    Ok(())
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
