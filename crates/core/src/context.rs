@@ -63,7 +63,6 @@ pub fn output_mode_for(command: &Commands) -> OutputMode {
         Commands::Read(cmd) => flag_mode(cmd.json, false),
         Commands::Search(cmd) => flag_mode(cmd.json, false),
         Commands::Verify(cmd) => flag_mode(cmd.json, false),
-        Commands::Stats(cmd) => flag_mode(cmd.json, false),
         Commands::Outline(cmd) => flag_mode(cmd.json, false),
         Commands::Patch(cmd) => flag_mode(cmd.json, cmd.verbose),
         Commands::Write(cmd) => flag_mode(cmd.json, cmd.verbose),
@@ -75,6 +74,13 @@ pub fn output_mode_for(command: &Commands) -> OutputMode {
         Commands::Snapshot(cmd) => flag_mode(cmd.json, false),
         Commands::Snapshots(cmd) => flag_mode(cmd.json, false),
         Commands::SnapshotRestore(cmd) => flag_mode(cmd.json, false),
+        Commands::Session(cmd) => match &cmd.command {
+            crate::cli::SessionSubcommand::Start(c) => flag_mode(c.json, false),
+            crate::cli::SessionSubcommand::Status(c) => flag_mode(c.json, false),
+            crate::cli::SessionSubcommand::Release(c) => flag_mode(c.json, false),
+            crate::cli::SessionSubcommand::Gc(c) => flag_mode(c.json, false),
+        },
+        Commands::AgentInstructions(cmd) => flag_mode(cmd.json, false),
         Commands::Serve(_) | Commands::Mcp(_) => OutputMode::Verbose,
     }
 }
@@ -85,7 +91,6 @@ pub fn json_pretty_for(command: &Commands) -> bool {
         Commands::Read(_)
         | Commands::Search(_)
         | Commands::Verify(_)
-        | Commands::Stats(_)
         | Commands::Outline(_)
         | Commands::Patch(_)
         | Commands::Write(_) => false,
@@ -93,6 +98,7 @@ pub fn json_pretty_for(command: &Commands) -> bool {
         Commands::Guide(_) | Commands::Remove(_) | Commands::Rename(_) => false,
         Commands::Update(_) => false,
         Commands::Snapshot(_) | Commands::Snapshots(_) | Commands::SnapshotRestore(_) => false,
+        Commands::Session(_) | Commands::AgentInstructions(_) => false,
         Commands::Serve(_) | Commands::Mcp(_) => false,
     }
 }

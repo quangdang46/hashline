@@ -1,3 +1,4 @@
+pub mod agent_instructions;
 pub mod common;
 pub mod file_lock;
 pub mod find_block;
@@ -10,8 +11,8 @@ pub mod remove;
 pub mod rename;
 pub mod search;
 pub mod serve;
+pub mod session;
 pub mod snapshots;
-pub mod stats;
 pub mod stream_patch;
 pub mod update;
 pub mod verify;

@@ -71,9 +71,6 @@ tempfile = { workspace = true }
 name = "hash_bench"
 harness = false
 
-[[bench]]
-name = "stats_bench"
-harness = false
 
 [[bench]]
 name = "verify_bench"

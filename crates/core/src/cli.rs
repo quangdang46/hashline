@@ -20,7 +20,6 @@ pub enum Commands {
     Read(ReadCmd),
     Search(SearchCmd),
     Verify(VerifyCmd),
-    Stats(StatsCmd),
     Outline(OutlineCmd),
     Patch(PatchCmd),
     Write(WriteCmd),
@@ -34,6 +33,128 @@ pub enum Commands {
     Snapshot(SnapshotCmd),
     Snapshots(SnapshotsCmd),
     SnapshotRestore(SnapshotRestoreCmd),
+    Session(SessionCmd),
+    /// Emit a one-line instruction for agent hooks (UserPromptSubmit/BeforeAgent).
+    AgentInstructions(AgentInstructionsCmd),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(
+    about = "Agent session lifecycle for shared cache/daemon reuse (start/status/release/gc)"
+)]
+pub struct SessionCmd {
+    #[command(subcommand)]
+    pub command: SessionSubcommand,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Subcommand)]
+pub enum SessionSubcommand {
+    /// Register (or refresh) a session lease and ensure the shared daemon.
+    Start(SessionStartCmd),
+    /// List live session leases (and expired ones pending gc).
+    Status(SessionStatusCmd),
+    /// Release a session lease (SessionEnd). Idempotent.
+    Release(SessionReleaseCmd),
+    /// Remove expired session leases (crash-safe cleanup).
+    Gc(SessionGcCmd),
+}
+
+/// How `session start` brings up the shared daemon.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
+pub enum DaemonMode {
+    /// Shared HTTP daemon on `--port` (default 17300). Works everywhere.
+    #[default]
+    #[value(name = "http")]
+    Http,
+    /// Shared Unix-socket daemon. Unix only.
+    #[value(name = "socket")]
+    Socket,
+    /// Lease only; do not start or probe a daemon.
+    #[value(name = "none")]
+    None,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "Register or refresh a session lease and ensure the shared daemon is up")]
+pub struct SessionStartCmd {
+    /// Session id. Defaults to `HASHLINE_SESSION_ID`, then
+    /// `GEMINI_SESSION_ID`, then a minted `hashline-<pid>-<time>`.
+    #[arg(long)]
+    pub id: Option<String>,
+    /// Workspace directory. Defaults to `HASHLINE_WORKSPACE`, then cwd.
+    #[arg(long)]
+    pub workspace: Option<String>,
+    /// Lease TTL in seconds (default 21600 = 6h; minimum 60).
+    #[arg(long, default_value_t = 6 * 60 * 60)]
+    #[serde(default)]
+    pub ttl_secs: u64,
+    /// Which shared daemon to ensure (default http).
+    #[arg(long, value_enum, default_value_t = DaemonMode::Http)]
+    #[serde(default)]
+    pub daemon: DaemonMode,
+    /// HTTP port for `--daemon http` (default 17300).
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Read hook JSON from stdin (Claude/Codex/Gemini) to get `session_id`/`cwd`.
+    /// Best-effort: on parse error this command exits 0 and prints nothing.
+    #[arg(long)]
+    #[serde(default)]
+    pub stdin: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "List live session leases and expired leases pending gc")]
+pub struct SessionStatusCmd {
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "Release a session lease (SessionEnd hook target; idempotent)")]
+pub struct SessionReleaseCmd {
+    /// Session id. Defaults to `HASHLINE_SESSION_ID` / `GEMINI_SESSION_ID`.
+    #[arg(long)]
+    pub id: Option<String>,
+    /// Read hook JSON from stdin to get `session_id`. Best-effort.
+    #[arg(long)]
+    #[serde(default)]
+    pub stdin: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "Remove expired session leases (crash-safe cleanup)")]
+pub struct SessionGcCmd {
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
+#[command(about = "Print a one-line Hashline instruction for coding-agent hooks")]
+pub struct AgentInstructionsCmd {
+    /// Target agent hook format (default: plain).
+    #[arg(long, value_enum, default_value_t = AgentHookFormat::Plain)]
+    #[serde(default)]
+    pub format: AgentHookFormat,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
+pub enum AgentHookFormat {
+    /// Print the instruction line as-is.
+    #[default]
+    #[value(name = "plain")]
+    Plain,
+    /// Claude Code / Codex hook JSON (hookSpecificOutput.additionalContext).
+    #[value(name = "claude")]
+    Claude,
+    /// Gemini CLI BeforeAgent hook JSON (hookSpecificOutput.additionalContext).
+    #[value(name = "gemini")]
+    Gemini,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
@@ -82,14 +203,6 @@ pub struct SearchCmd {
 pub struct VerifyCmd {
     pub file: PathBuf,
     pub anchors: Vec<String>,
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
-#[command(about = "Report cheap file facts (line count, bytes, newline style)")]
-pub struct StatsCmd {
-    pub file: PathBuf,
     #[arg(long)]
     pub json: bool,
 }

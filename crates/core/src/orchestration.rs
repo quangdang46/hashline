@@ -12,7 +12,6 @@ pub fn command_name(command: &Commands) -> &'static str {
         Commands::Read(_) => "read",
         Commands::Search(_) => "search",
         Commands::Verify(_) => "verify",
-        Commands::Stats(_) => "stats",
         Commands::Outline(_) => "outline",
         Commands::Patch(_) => "patch",
         Commands::Write(_) => "write",
@@ -26,6 +25,13 @@ pub fn command_name(command: &Commands) -> &'static str {
         Commands::Snapshot(_) => "snapshot",
         Commands::Snapshots(_) => "snapshots",
         Commands::SnapshotRestore(_) => "snapshot-restore",
+        Commands::Session(cmd) => match &cmd.command {
+            crate::cli::SessionSubcommand::Start(_) => "session start",
+            crate::cli::SessionSubcommand::Status(_) => "session status",
+            crate::cli::SessionSubcommand::Release(_) => "session release",
+            crate::cli::SessionSubcommand::Gc(_) => "session gc",
+        },
+        Commands::AgentInstructions(_) => "agent-instructions",
     }
 }
 
@@ -59,7 +65,6 @@ pub fn run_command<W: Write, E: Write>(
         Commands::Read(cmd) => commands::read::run(&mut context, cmd).map(|_| 0),
         Commands::Search(cmd) => commands::search::run(&mut context, cmd).map(|_| 0),
         Commands::Verify(cmd) => commands::verify::run(&mut context, cmd).map(|_| 0),
-        Commands::Stats(cmd) => commands::stats::run(&mut context, cmd).map(|_| 0),
         Commands::Outline(cmd) => commands::outline::run(&mut context, cmd).map(|_| 0),
         Commands::Patch(cmd) => commands::patch::run(&mut context, cmd).map(|_| 0),
         Commands::Write(cmd) => commands::write::run(&mut context, cmd).map(|_| 0),
@@ -76,6 +81,10 @@ pub fn run_command<W: Write, E: Write>(
         }
         Commands::SnapshotRestore(cmd) => {
             commands::snapshots::run_snapshot_restore(&mut context, cmd).map(|_| 0)
+        }
+        Commands::Session(cmd) => commands::session::run(&mut context, cmd).map(|_| 0),
+        Commands::AgentInstructions(cmd) => {
+            commands::agent_instructions::run(&mut context, cmd).map(|_| 0)
         }
     }?;
 

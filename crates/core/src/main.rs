@@ -33,7 +33,12 @@ fn main() {
     // unsupported tools, and remote self-updates)
     let should_route = !matches!(
         &cli.command,
-        Commands::Serve(_) | Commands::Mcp(_) | Commands::Guide(_) | Commands::Update(_)
+        Commands::Serve(_)
+            | Commands::Mcp(_)
+            | Commands::Guide(_)
+            | Commands::Update(_)
+            | Commands::Session(_)
+            | Commands::AgentInstructions(_)
     );
 
     // Resolve the daemon tool call up front. `None` means the command
@@ -475,12 +480,16 @@ fn daemon_route(command: &Commands) -> Option<(&'static str, Value)> {
         }
         Commands::Search(_) => None, // daemon has no search tool yet; run locally
         Commands::Verify(_) => None, // daemon has no verify tool yet; run locally
-        Commands::Stats(_) => None,  // daemon has no stats tool; run locally
         Commands::Outline(_) => None, // daemon has no outline tool; run locally
         // Durable snapshots live in the local snapshot dir; the daemon has
         // no snapshot tools yet — run locally.
         Commands::Snapshot(_) | Commands::Snapshots(_) | Commands::SnapshotRestore(_) => None,
-        Commands::Guide(_) | Commands::Serve(_) | Commands::Mcp(_) | Commands::Update(_) => None,
+        Commands::Guide(_)
+        | Commands::Serve(_)
+        | Commands::Mcp(_)
+        | Commands::Update(_)
+        | Commands::Session(_)
+        | Commands::AgentInstructions(_) => None,
     }
 }
 

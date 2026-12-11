@@ -227,9 +227,6 @@ pub fn run<W: Write, E: Write>(
       Find lines by substring or regex; prints N:hhhh anchors.
   hashline verify <file> N:hhhh ... [--json]
       Check anchors from an earlier read are still fresh.
-  hashline stats <file> [--json]
-      Cheap file facts: lines, bytes, newline style, BOM, trailing
-      newline. No per-line hashing.
   hashline outline <file> [--json]
       List top-level definitions with anchors (tree-sitter; Rust and
       Python only). One `N:hhhh kind name` row per definition, in
