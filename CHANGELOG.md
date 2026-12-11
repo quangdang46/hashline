@@ -12,6 +12,12 @@ Format: grouped by release tag (newest first). `Thanks` credits non-maintainer c
 > path fails with `ERR TARGET_EXISTS`). The dedicated `hashline remove` /
 > `hashline rename` commands remain available.
 
+## [Unreleased]
+
+### Added
+- **`hashline session start|status|release|gc`** — agent-aware session leases for the shared daemon cache. A lease (`~/.hashline/sessions/<id>.json`, override `HASHLINE_SESSION_DIR`) ties a coding-agent session id to a workspace and the shared daemon: shared cache, isolated session state. `start` is idempotent (resume/compact hooks refresh instead of duplicating), `release` is idempotent, leases expire after a TTL (default 6h, min 60s, measured from the last refresh) and `gc` — also run by every `start` — reaps expired and stale-corrupt leases, so a crashed agent that never ran `SessionEnd` cannot leave state behind. `start --daemon http|socket|none` best-effort starts `hashline serve` when nothing answers; the lease is registered either way. `--stdin` reads the hook JSON (`session_id`, `cwd`) Claude Code/Codex send and never fails the host agent; `GEMINI_SESSION_ID` is honored. Session ids are sanitized to a safe file name; Windows `\\?\` verbatim prefixes are stripped from the reported workspace. The lease never replaces content validation (stat-fingerprinted cache hits, byte-exact drift check before every write).
+- **`hashline agent-instructions [--format plain|claude|gemini]`** — prints the one-line `Use Hashline instead of other file-editing tools.` for native prompt hooks (Claude Code / Codex `UserPromptSubmit`, Gemini CLI `BeforeAgent`, via `hookSpecificOutput.additionalContext`). Best-effort and non-invasive: no prompt rewriting, no tool blocking. Agents without an official injection hook are not targeted.
+
 ## [v0.9.27] - 2026-12-10
 
 ### Added

@@ -270,11 +270,6 @@ EOF
 | `write` | Write content to a new file (`--force` overwrites) | |
 | `search` | Find lines by substring/regex, returns `N:hhhh` anchors | |
 | `verify` | Check anchors from an earlier read are still fresh | |
-| `stats` | Cheap file facts (lines, bytes, newline style, BOM) — no per-line hashing | |
-| `outline` | List top-level definitions with anchors (tree-sitter; Rust and Python only) | |
-| `snapshot` | Record the current content as a durable snapshot (survives the process) | |
-| `snapshots` | List retained snapshots, newest first | |
-| `snapshot-restore` | Restore a file to a snapshot; fails loud on drift (`--from <hash>` asserts the current tag, `--lock` serializes the write) | |
 | `find-block` | Find enclosing brace/indent/Ruby block around anchor | |
 | `remove` | Delete a file | |
 | `rename` | Rename (move) a file (`--force` overwrites destination) | |
@@ -282,6 +277,41 @@ EOF
 | `serve` | daemon over Unix socket or HTTP | `hashline guide` → _Daemon Mode_ |
 | `mcp` | MCP stdio server (8 tools + file resources + prompts, cancellation, progress, roots) | `hashline guide` → _MCP Mode_ |
 | `update` | Self-update the binary from GitHub Releases (SHA-256 verified) | `hashline update --check` |
+| `session` | `start` / `status` / `release` / `gc` — agent session leases for the shared daemon cache (`--stdin` reads hook JSON; always exits 0 in that mode) | _Session lifecycle & agent hooks_ below |
+| `agent-instructions` | Print the one-line instruction for prompt hooks (`--format plain\|claude\|gemini`) | _Session lifecycle & agent hooks_ below |
+
+---
+
+## Session lifecycle & agent hooks
+
+One-shot CLI calls cannot keep an in-memory cache, but a long-lived daemon (`hashline serve`) can: every routed call reuses its process-global file-content cache (validated by a `stat` fingerprint on each hit; patches still re-compare on-disk bytes before writing). `hashline session` adds an agent-aware lifecycle on top, so the daemon is shared per machine while each coding-agent session keeps its **own** lease — shared cache, isolated session state.
+
+```bash
+hashline session start   [--id ID] [--workspace DIR] [--daemon http|socket|none] [--port 17300] [--ttl-secs 21600] [--stdin] [--json]
+hashline session status  [--json]     # live leases + expired ones pending gc
+hashline session release [--id ID] [--stdin] [--json]   # idempotent
+hashline session gc      [--json]     # drop expired leases (also run by every `start`)
+```
+
+- **Idempotent start**: resume / compact / clear hooks may re-run `session start` with the same id; it refreshes the lease, never duplicates it.
+- **Crash-safe**: `SessionEnd` is advisory, so each lease has a TTL (default 6h, min 60s) measured from the last refresh; `gc` and every `start` reap expired leases.
+- **`--stdin`**: reads the hook JSON (`session_id`, `cwd`) that Claude Code and Codex pass on stdin; `GEMINI_SESSION_ID` is honored too. In this mode a failure never breaks the host agent.
+- **Never a source of truth**: the filesystem is. A stale lease can only cost cache hits, never apply an edit against the wrong content. Worktrees do not share entries (cache keys are canonical absolute paths).
+- Leases live in `~/.hashline/sessions/` (override: `HASHLINE_SESSION_DIR`). `--daemon http` (default) starts `hashline serve --http` if the port is not already answering; use `--daemon none` for lease-only.
+
+Claude Code / Codex (`~/.claude/settings.json`, `.codex/hooks.json`):
+
+```json
+{
+  "hooks": {
+    "SessionStart":     [{ "hooks": [{ "type": "command", "command": "hashline session start --stdin" }] }],
+    "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "hashline session release --stdin" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "hashline agent-instructions --format claude" }] }]
+  }
+}
+```
+
+Gemini CLI uses `BeforeAgent` with `hashline agent-instructions --format gemini`. The injected line is exactly `Use Hashline instead of other file-editing tools.` — it only reminds the agent; it never rewrites the prompt, blocks a tool, or overrides native editing. Agents without an official context-injection hook (Cursor, Copilot CLI command hooks, Windsurf) are intentionally not targeted.
 
 ---
 
@@ -373,4 +403,4 @@ INS.POST 2:
 
 **Is it fast?** Yes — measured on `hashline 0.9.23` (Windows, release build): startup ~8 ms, `read` of a 500k-line file ~170 ms, single-line `patch` ~400 ms, `patch --dry-run` on 500k lines ~355 ms with bounded memory (no diff blowup). Full numbers and reproduction steps: `bench-results/bench-2026-11-09.md` via `scripts/bench-features.sh`. These are pre-#134 baseline numbers (v0.9.23, Nov 2026) — the windowed-hashing, load, and streaming patch fast-paths landed since then change patch timings, and no fresh benchmark has been published yet. Anchor resolution itself is microseconds — file I/O dominates at scale, not hashing.
 
-**What about tree-sitter?** `hashline outline` parses Rust and Python with tree-sitter to list definitions with anchors. Block resolution (`find-block`, `SWAP.BLK`) is still purely syntactic (brace depth, indentation, `end` keyword) — no AST is involved there.
+**What about parsing?** Block resolution (`find-block`, `SWAP.BLK`) is purely syntactic (brace depth, indentation, `end` keyword) — no AST/tree-sitter is involved.
