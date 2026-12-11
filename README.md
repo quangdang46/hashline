@@ -278,7 +278,7 @@ EOF
 | `mcp` | MCP stdio server (8 tools + file resources + prompts, cancellation, progress, roots) | `hashline guide` → _MCP Mode_ |
 | `update` | Self-update the binary from GitHub Releases (SHA-256 verified) | `hashline update --check` |
 | `session` | `start` / `status` / `release` / `gc` — agent session leases for the shared daemon cache (`--stdin` reads hook JSON; always exits 0 in that mode) | _Session lifecycle & agent hooks_ below |
-| `agent-instructions` | Print the one-line instruction for prompt hooks (`--format plain\|claude\|gemini`) | _Session lifecycle & agent hooks_ below |
+| `agent-instructions` | Print the instruction for prompt hooks (`--format plain\|claude\|gemini\|droid`); prefetches anchored listings for files the prompt names | _Session lifecycle & agent hooks_ below |
 | `hook` | `detect` / `install` / `status` / `uninstall` — installs/uninstalls the managed SessionStart/SessionEnd + prompt-injection hooks into Claude Code, Codex, and Gemini configs (idempotent; user config preserved; `--agent claude-code\|codex\|gemini`, `--home DIR`, `--json`) | _Session lifecycle & agent hooks_ below |
 
 ---
@@ -313,6 +313,8 @@ Claude Code / Codex (`~/.claude/settings.json`, `.codex/hooks.json`):
 ```
 
 Gemini CLI uses `BeforeAgent` with `hashline agent-instructions --format gemini`. The injected line is exactly `Use Hashline for all file edits, not str_replace. Reuse the anchors each patch returns for the next edit — don't re-read the file.` — it only reminds the agent; it never rewrites the prompt, blocks a tool, or overrides native editing. Agents without an official context-injection hook (Cursor, Copilot CLI command hooks, Windsurf) are intentionally not targeted.
+
+The prompt hook also prefetches: it reads the hook JSON (`prompt`, `cwd`) on stdin, and for existing files the prompt names it appends their anchored listing (the same `[path#hash]` + `N:hhhh|content` shape as `hashline read`) to the injected context, so the agent's first edit needs no separate read round-trip. The prefetch is hard-capped (at most 3 files, 300 anchored lines total, 64 KiB, files over 1 MiB skipped; truncation is marked), sensitive-looking filenames (`.env*`, `*credential*`, `*secret*`, `*.pem`, `id_rsa*`, anything under `.ssh`/`.aws`/`.gnupg`, …) are never prefetched, and every failure (malformed JSON, missing/binary/unreadable file) degrades silently to the one-liner. Running the command by hand in a terminal never reads stdin.
 
 `hashline hook install` detects those agents on this machine and installs the entries above for you (idempotent — re-running never duplicates; existing user hooks are preserved). `hashline hook status` reports `installed` / `not-installed` / `not-present` / `unsupported` per agent; `hashline hook uninstall` removes only hashline-managed entries. The installers run `hook install` after installing the binary (skip with `--no-hook` / `-NoHook`) and `hook uninstall` before removing it, so hooks never outlive the binary.
 

@@ -30,7 +30,8 @@ pub enum Commands {
     Rename(RenameCmd),
     Update(UpdateCmd),
     Session(SessionCmd),
-    /// Emit a one-line instruction for agent hooks (UserPromptSubmit/BeforeAgent).
+    /// Emit the Hashline instruction for agent hooks (UserPromptSubmit/BeforeAgent),
+    /// prefetched with anchored listings for files the prompt names.
     AgentInstructions(AgentInstructionsCmd),
     Hook(HookCmd),
 }
@@ -191,7 +192,9 @@ pub struct SessionGcCmd {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
-#[command(about = "Print a one-line Hashline instruction for coding-agent hooks")]
+#[command(
+    about = "Print the Hashline instruction for coding-agent hooks (prefetches anchored listings for files named in the prompt)"
+)]
 pub struct AgentInstructionsCmd {
     /// Target agent hook format (default: plain).
     #[arg(long, value_enum, default_value_t = AgentHookFormat::Plain)]

@@ -292,9 +292,14 @@ pub fn run<W: Write, E: Write>(
     `start --stdin` reads hook JSON (session_id, cwd) and never
     fails the host agent; leases expire by TTL and `gc` reaps them.
 
-  hashline agent-instructions [--format plain|claude|gemini]
-    Prints the one-line instruction prompt hooks inject:
+  hashline agent-instructions [--format plain|claude|gemini|droid]
+    Prints the instruction prompt hooks inject:
     "Use Hashline for all file edits, not str_replace. Reuse the anchors each patch returns for the next edit — don't re-read the file."
+    When run as a prompt hook it also reads the hook JSON on stdin
+    and prefetches anchored listings (max 3 files / 300 lines) for
+    existing files the prompt names, so the first edit needs no
+    separate read. Sensitive filenames (.env, *.pem, credentials…)
+    are skipped; any failure degrades to the one-liner alone.
 
   hashline hook detect|install|status|uninstall [--json]
     Installs/removes the managed SessionStart/SessionEnd +
