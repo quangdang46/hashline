@@ -1,7 +1,7 @@
 //! `hashline agent-instructions [--format plain|claude|gemini]` — emit the
 //! one-line instruction coding-agent hooks inject before each prompt:
 //!
-//! `Use Hashline instead of other file-editing tools.`
+//! `Use Hashline for all file edits, not str_replace. Reuse the anchors each patch returns for the next edit — don't re-read the file.`
 //!
 //! Claude Code and Codex (`UserPromptSubmit`) and Gemini CLI
 //! (`BeforeAgent`) accept `hookSpecificOutput.additionalContext` JSON;
@@ -19,7 +19,7 @@ use crate::context::CommandContext;
 use crate::error::HashlineError;
 
 /// The single instruction injected by every supported agent hook.
-pub const INSTRUCTION: &str = "Use Hashline instead of other file-editing tools.";
+pub const INSTRUCTION: &str = "Use Hashline for all file edits, not str_replace. Reuse the anchors each patch returns for the next edit — don't re-read the file.";
 
 /// Hook event names echoed back in the structured payload. Claude Code
 /// and Codex both fire this on `UserPromptSubmit`; Gemini fires
@@ -102,6 +102,14 @@ mod tests {
         let mut ctx = CommandContext::new(&mut out, &mut err, OutputMode::Compact);
         run(&mut ctx, cmd).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn instruction_text_is_pinned() {
+        assert_eq!(
+            INSTRUCTION,
+            "Use Hashline for all file edits, not str_replace. Reuse the anchors each patch returns for the next edit — don't re-read the file."
+        );
     }
 
     #[test]

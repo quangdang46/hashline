@@ -312,7 +312,7 @@ Claude Code / Codex (`~/.claude/settings.json`, `.codex/hooks.json`):
 }
 ```
 
-Gemini CLI uses `BeforeAgent` with `hashline agent-instructions --format gemini`. The injected line is exactly `Use Hashline instead of other file-editing tools.` — it only reminds the agent; it never rewrites the prompt, blocks a tool, or overrides native editing. Agents without an official context-injection hook (Cursor, Copilot CLI command hooks, Windsurf) are intentionally not targeted.
+Gemini CLI uses `BeforeAgent` with `hashline agent-instructions --format gemini`. The injected line is exactly `Use Hashline for all file edits, not str_replace. Reuse the anchors each patch returns for the next edit — don't re-read the file.` — it only reminds the agent; it never rewrites the prompt, blocks a tool, or overrides native editing. Agents without an official context-injection hook (Cursor, Copilot CLI command hooks, Windsurf) are intentionally not targeted.
 
 `hashline hook install` detects those agents on this machine and installs the entries above for you (idempotent — re-running never duplicates; existing user hooks are preserved). `hashline hook status` reports `installed` / `not-installed` / `not-present` / `unsupported` per agent; `hashline hook uninstall` removes only hashline-managed entries. The installers run `hook install` after installing the binary (skip with `--no-hook` / `-NoHook`) and `hook uninstall` before removing it, so hooks never outlive the binary.
 

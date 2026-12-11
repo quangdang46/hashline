@@ -294,7 +294,7 @@ pub fn run<W: Write, E: Write>(
 
   hashline agent-instructions [--format plain|claude|gemini]
     Prints the one-line instruction prompt hooks inject:
-    "Use Hashline instead of other file-editing tools."
+    "Use Hashline for all file edits, not str_replace. Reuse the anchors each patch returns for the next edit — don't re-read the file."
 
   hashline hook detect|install|status|uninstall [--json]
     Installs/removes the managed SessionStart/SessionEnd +
